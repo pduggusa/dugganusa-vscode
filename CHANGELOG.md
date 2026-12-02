@@ -1,10 +1,25 @@
 # Changelog
 
-## [Unreleased]
+## [1.1.0] - 2026-12-02
 
 ### Fixed
-- **Check Tor Relay always answered "NOT a known Tor relay".** `/tor/relays` returns `data.hits`, never an array at `data`, and its search is fuzzy (`q=1.1.1.1` returns relay `89.247.27.1`). It now reads `data.hits` and requires an exact address match.
-- README: the free key is 10 lookups/day, not "full query volume"; unregistered keys get `401`, not `429`.
+- **Free keys got "NOT verified" on every indicator.** Lookups called `/api/v1/search/correlate`, which requires a Pro or Enterprise key and answers a free key with `403`. The extension now checks the key's tier once (`/api-keys/verify`, which does not use the daily allowance) and picks a lookup that key may call:
+  - Pro / Enterprise: `GET /search/correlate` (unchanged).
+  - Free: the DugganUSA MCP endpoint (`POST /api/v1/mcp`), tool `correlate` for IPs and domains and `enrich-ioc` for hashes and `.onion` addresses. Same exact-presence lookup, Bearer header.
+  - CVE IDs: the public CISA KEV search (`/threat-intel/kev/search`), exact CVE ID match only. Uses no allowance.
+- Reads the current response fields: `held`, `held_in`, `held_basis`, `incomplete`, `parent`, `block_coverage`, `neighbors`. **Reference-only** records, **subdomains of a listed host** and **range (block) coverage** are shown as Information ("a reference, not a detection"), never as a detection. `incomplete: true` on an indicator we do not hold is NOT verified, never clean.
+- **Check Tor Relay always answered "NOT a known Tor relay".** `/tor/relays` returns `data.hits`, never an array at `data`, and its search is fuzzy (`q=1.1.1.1` returns relay `89.247.27.1`). It now reads `data.hits`, requires an exact address match, and treats a missing `hits` array, a non-2xx or a timeout as NOT verified.
+- The first-run welcome never showed: it referenced `context` outside `activate` and threw.
+- Hover and lookup links no longer open a keyed API URL (which answered `401` in the browser). Details are in the diagnostic hover; the lookup offers "Copy Details".
+
+### Changed
+- **Automatic scanning is off by default for free keys** (new `dugganusa.autoScan`: `auto` | `on` | `off`, default `auto` = automatic only with a Pro or Enterprise key). Right-click lookup and "Scan Current File" always work. Each scan spends at most `dugganusa.maxLookupsPerScan` lookups (automatic: 20 Pro, 5 free; a workspace scan 200 / 10 in total); indicators over the cap are reported as *not checked*, never clean.
+- Clear messages: `401` / no key -> "Get Free API Key"; `429` or the daily limit -> "See Pricing" (https://analytics.dugganusa.com/pricing). After a daily limit, scans stop calling the API until 00:00 UTC.
+- Concurrent lookups of the same indicator share one request; successful answers are cached in memory for 5 minutes; failures are never cached.
+- Never looks up private, loopback, link-local, CGNAT, documentation, benchmarking or multicast addresses or public DNS resolvers.
+- No corpus figures are hard-coded in the extension any more. README figures refreshed from the live `/api/v1/search/stats` (2.3M+ indicator records, 44M+ documents).
+- README: the free key has a daily allowance and does not cover unlimited query volume; the withdrawn Shield tier is removed from the pricing table.
+- Added a hermetic unit test suite (`npm test`; stubs `vscode` and `https`, no network).
 
 ## [1.0.1] - 2026-09-29
 

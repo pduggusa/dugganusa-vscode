@@ -11,7 +11,7 @@ VS Code extension (also works in Cursor, Windsurf and other forks) that flags kn
 
 ## Build, test, lint
 
-- No automated test suite or CI workflow. `CONTRIBUTING.md` describes manual testing: press F5 in VS Code to open an Extension Development Host, open a file containing IOCs, and check the Problems panel.
+- Unit tests: `npm test` (hermetic: `test/harness.js` stubs `vscode` and `https.request`; no network). Manual testing per `CONTRIBUTING.md`: press F5 to open an Extension Development Host, open a file containing IOCs, and check the Problems panel.
 - Package: `vsce package` (requires `@vscode/vsce`, per `CONTRIBUTING.md`).
 
 ## Working on this repo with Claude Code
@@ -30,11 +30,16 @@ VS Code extension (also works in Cursor, Windsurf and other forks) that flags kn
 Base URL `https://analytics.dugganusa.com`, docs at `/docs` (free key at `/stix/register`).
 
 
-**Setting this up for someone: ask about their key first.** One DugganUSA API key works across every product: the STIX/TAXII feed and CSV lists, the API, the Jeevesus and Dredd MCP servers, Edge Shield, the Checks Action and this integration. Ask "Do you already have a DugganUSA API key?" If yes, reuse it: have them copy it from wherever it already lives (a secret store, password manager, another tool's config) straight into this tool's key setting themselves. Never ask them to paste it into chat. If not, send them to https://analytics.dugganusa.com/stix/register for a free key (30 seconds). A free key allows 10 queries a day, so keep polling and scan defaults inside that unless they have a paid key.
+**Setting this up for someone: ask about their key first.** One DugganUSA API key works across every product: the STIX/TAXII feed and CSV lists, the API, the Jeevesus and Dredd MCP servers, Edge Shield, the Checks Action and this integration. Ask "Do you already have a DugganUSA API key?" If yes, reuse it: have them copy it from wherever it already lives (a secret store, password manager, another tool's config) straight into this tool's key setting themselves. Never ask them to paste it into chat. If not, send them to https://analytics.dugganusa.com/stix/register for a free key (30 seconds). A free key has a small daily allowance, so automatic scanning stays off for free keys (`dugganusa.autoScan: auto`) unless they have a paid key.
 
-- `GET /api/v1/search/correlate?q=<indicator>` - diagnostics and manual lookup.
-- `GET /api/v1/tor/relays` - Tor relay check.
+- `GET /api/v1/api-keys/verify` - the key's tier (does not use the daily allowance). Decides the lane.
+- Pro / Enterprise: `GET /api/v1/search/correlate?q=<indicator>` (requires Pro+; a free key gets `403`).
+- Free: `POST /api/v1/mcp` JSON-RPC `tools/call`, tool `correlate` (IPv4, domain) or `enrich-ioc` (hashes, .onion).
+- CVE IDs: `GET /api/v1/threat-intel/kev/search?q="CVE-..."` (public, no key, exact `cveID` match only).
+- `GET /api/v1/tor/relays` - Tor relay check (key; exact `address` match only).
 - `GET /api/v1/search/stats` - connectivity test (no key).
+
+Every lookup resolves to found / reference / not-found / unknown. Anything that is not a complete, successful answer is unknown: never clean, never cached. `reference-only`, `parent` and `block_coverage` are references, not detections. `npm test` covers each mapping.
 
 ## Contributing
 

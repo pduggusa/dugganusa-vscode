@@ -11,7 +11,7 @@
 
 Your editor keeps your code; the extension shares only the indicators it finds and brings back the DugganUSA Feed's context on each.
 
-**Scan your code for threat indicators in real-time. Cross-platform. Free registered key.** Corpus size: [live counts](https://analytics.dugganusa.com/api/v1/search/stats).
+**Scan your code for threat indicators. Cross-platform. Works with a free registered key.** Corpus on 2026-12-02: 2.3M+ indicator records within 44M+ documents ([live counts](https://analytics.dugganusa.com/api/v1/search/stats)).
 
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code-Marketplace-blue?logo=visual-studio-code)](https://marketplace.visualstudio.com/items?itemName=DugganUSALLC.dugganusa-threat-intel)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -22,15 +22,22 @@ Your editor keeps your code; the extension shares only the indicators it finds a
 
 Every IP address, domain, SHA256 hash, and CVE ID in your code is a potential indicator of compromise. This extension finds them automatically and checks each one against the [DugganUSA threat intelligence index](https://analytics.dugganusa.com) — the same STIX 2.1 feed published at analytics.dugganusa.com/api/v1/stix-feed.
 
-**Open a file. Save a file. The scanner runs.** Known-bad indicators appear as inline warnings with enrichment details — malware family, threat type, source, and cross-index hit count. No context switching. No browser tabs. No copy-paste into VirusTotal. The intelligence is in your editor where the code already is.
+**Open a file. Save a file. The scanner runs** (automatically with a Pro or Enterprise key; on request with a free key, see below). Listed indicators appear as inline warnings with enrichment details: malware family, actor, confidence, source, and why we hold it. No context switching. No browser tabs. No copy-paste into VirusTotal. The intelligence is in your editor where the code already is.
 
 ### Example
 
-You open a config file. Line 42 has a hardcoded IP: `185.39.19.176`. The extension highlights it:
+You open a config file. Line 42 has a hardcoded IP: `101.36.104.239`. The extension highlights it (live answer, 2026-12-02):
 
-> **DugganUSA: 185.39.19.176 — IOC: Cobalt Strike C2 (via SSLBL) | Blocked 47x (12 cross-index hits)**
+> **DugganUSA: 101.36.104.239 - listed by DugganUSA (config_probe, confidence 95, source: edge-honeypot; attribution: first-party; basis: observed; held in: iocs, indicator_graph, blocked; strength: multi-lane)**
 
-Right-click, "View in DugganUSA" opens the full correlation in your browser.
+Hover the squiggle for the detail. Every answer is one of four:
+
+| Answer | Shown as | Meaning |
+|--------|----------|---------|
+| **Listed** | Warning | We hold this exact indicator |
+| **Reference, not a detection** | Information | A record exists but it is not a listing: named only in proof-of-concept code or cited research, a subdomain of a listed host, inside a range our feed carries, or a historical record |
+| **No record** | nothing | We hold no record. That is not proof of safety |
+| **NOT verified** | status bar | The lookup failed, timed out, was rate limited, hit the per-scan cap, or the answer was incomplete. Never shown as clean |
 
 ---
 
@@ -48,14 +55,13 @@ Right-click, "View in DugganUSA" opens the full correlation in your browser.
 
 | Feature | Description |
 |---------|-------------|
-| **Auto-scan on save** | Every saved file is scanned for IOC patterns |
-| **Auto-scan on open** | Files are checked when you open them |
+| **Auto-scan on save and open** | On by default for Pro and Enterprise keys; off by default for free keys so one file cannot use up the daily allowance (`dugganusa.autoScan`) |
 | **Right-click lookup** | Select any text, right-click, "DugganUSA: Look Up Selected Text" |
 | **Workspace scan** | Scan up to 50 files across your project in one command |
 | **Inline diagnostics** | Yellow squiggly warnings with enrichment in the Problems panel |
-| **Cross-index correlation** | Each indicator checked against IOCs, block events, adversary profiles, CISA KEV, and more |
-| **Smart filtering** | Skips known-safe IPs (localhost, DNS resolvers) and common domains |
-| **5-minute cache** | Results cached locally to minimize API calls |
+| **Exact lookups** | IPs and domains are checked for exact presence in our IOC records, published blocklist and indicator graph; hashes against our IOC records; CVE IDs against CISA KEV |
+| **Smart filtering** | Never looks up private, loopback, link-local, documentation or multicast addresses, public DNS resolvers, or common platform domains |
+| **5-minute cache** | Successful answers cached in memory and repeated lookups deduplicated; failures are never cached |
 | **First-run setup** | Welcome walkthrough guides you through API key configuration |
 | **Prerequisite checks** | Validates API connectivity and key format on activation |
 | **Privacy-first** | Only IOC values are sent to the API — never source code, file paths, or file contents |
@@ -97,7 +103,13 @@ For more on installing extensions, see the [VS Code Extension Marketplace docs](
 
 Visit **[analytics.dugganusa.com/stix/register](https://analytics.dugganusa.com/stix/register)**. No credit card. No login. Takes 30 seconds.
 
-The DugganUSA feed is **API-key-enforced**. Anonymous requests and unregistered keys return `401`; a key past its daily limit returns `429`. The extension shows both as unknown, never clean. The free tier is a **free registered key** — not anonymous access — so register first, then drop the key into your settings. The free key allows **10 lookups a day**. With `scanOnOpen` and `scanOnSave` on (the defaults), one file can use up to 20, so on the free tier turn those off and use **DugganUSA: Look Up Selection** on demand, or see [pricing](https://analytics.dugganusa.com/pricing).
+The DugganUSA API is **API-key-enforced**. An unregistered key gets `401`; a key past its daily limit gets `429`. The extension shows both as NOT verified, never clean, and tells you what to do (register, or see [pricing](https://analytics.dugganusa.com/pricing)). The free tier is a **free registered key**, not anonymous access, and it has a **daily allowance**; it does not cover unlimited query volume.
+
+How the extension spends it:
+
+- **Free key:** automatic scanning on open and save is **off by default**. Use right-click **DugganUSA: Look Up Selected Text** or **Scan Current File** when you want an answer. Each scan checks at most 5 indicators against your allowance (a workspace scan, 10 in total); the rest are reported as *not checked*, never as clean. Set `dugganusa.autoScan` to `on` to scan automatically anyway.
+- **Pro / Enterprise key:** automatic scanning is on, up to 20 lookups per file (200 per workspace scan).
+- **CVE IDs** are checked against the public CISA KEV search and do not use your allowance. Cached answers do not either.
 
 ### 3. Configure
 
@@ -106,8 +118,10 @@ Open VS Code Settings (Ctrl+, / Cmd+,) and search for "DugganUSA":
 | Setting | Description | Default |
 |---------|-------------|---------|
 | `dugganusa.apiKey` | Your API key (`dugusa_...` format) | *(empty)* |
-| `dugganusa.scanOnSave` | Auto-scan files when saved | `true` |
-| `dugganusa.scanOnOpen` | Auto-scan files when opened | `true` |
+| `dugganusa.autoScan` | `auto`: scan on open/save only with a Pro or Enterprise key. `on`: with any key. `off`: never | `auto` |
+| `dugganusa.scanOnSave` | Scan when saved (when `autoScan` allows) | `true` |
+| `dugganusa.scanOnOpen` | Scan when opened (when `autoScan` allows) | `true` |
+| `dugganusa.maxLookupsPerScan` | Lookups one scan may spend; `0` = automatic (20 Pro, 5 free) | `0` |
 | `dugganusa.apiUrl` | API base URL (change only for on-prem) | `https://analytics.dugganusa.com/api/v1` |
 
 Or edit `settings.json`:
@@ -115,8 +129,7 @@ Or edit `settings.json`:
 ```json
 {
   "dugganusa.apiKey": "dugusa_YOUR_KEY_HERE",
-  "dugganusa.scanOnSave": true,
-  "dugganusa.scanOnOpen": true
+  "dugganusa.autoScan": "auto"
 }
 ```
 
@@ -136,7 +149,8 @@ Open the **Command Palette** (Ctrl+Shift+P / Cmd+Shift+P):
 |---------|-------------|
 | `DugganUSA: Scan Current File` | Scan the active file now |
 | `DugganUSA: Scan Entire Workspace` | Scan up to 50 project files |
-| `DugganUSA: Look Up Selected Text` | Right-click or palette lookup |
+| `DugganUSA: Look Up Selected Text` | Right-click or palette lookup (IP, domain, SHA256/SHA1/MD5, CVE) |
+| `DugganUSA: Check Tor Relay` | Is the selected IPv4 address a known Tor relay? |
 | `DugganUSA: AIPM Audit` | Audit any domain's AI presence — opens inside VS Code |
 | `DugganUSA: Open STIX Feed & Pricing` | Browse STIX feed tiers in-editor |
 
@@ -146,10 +160,10 @@ Open the **Command Palette** (Ctrl+Shift+P / Cmd+Shift+P):
 
 | Pattern | Example | Detection |
 |---------|---------|-----------|
-| **IPv4** | `185.39.19.176` | Cobalt Strike C2, 12 hits |
-| **Domains** | `welcome.supp0v3.com` | STX RAT C2, CPUID supply chain |
-| **SHA256** | `52862b538459c8...` | STX RAT payload, 3 hits |
-| **CVE IDs** | `CVE-2026-21643` | Fortinet EMS SQLi, CISA KEV |
+| **IPv4** | `185.39.19.176` | Exact presence in our IOC records, published blocklist and indicator graph |
+| **Domains** | `welcome.supp0v3.com` | Exact presence; a subdomain of a listed host is shown as a reference |
+| **SHA256** | `52862b538459c8...` | Exact presence in our IOC records |
+| **CVE IDs** | `CVE-2026-21643` | Listed in CISA KEV (known exploited) |
 
 ---
 
@@ -159,8 +173,7 @@ The extension is **free and open source** (MIT). The API has tiered rate limits:
 
 | Tier | Price |
 |------|-------|
-| **Free** | $0, 10 queries/day |
-| **Shield** | $24/mo |
+| **Free** | $0, daily allowance (evaluation tier) |
 | **Pro** | $99/mo or $948/yr |
 | **Enterprise** | $995/mo or $9,950/yr |
 
@@ -174,7 +187,7 @@ Register at [analytics.dugganusa.com/stix/register](https://analytics.dugganusa.
 
 - [VS Code](https://code.visualstudio.com/) 1.85+
 - Internet connectivity (degrades gracefully offline)
-- Free API key recommended
+- A DugganUSA API key (free to register)
 
 **Fully cross-platform** — no native dependencies. Works on:
 Windows, macOS, Linux, [WSL](https://code.visualstudio.com/docs/remote/wsl), [Remote SSH](https://code.visualstudio.com/docs/remote/ssh), [GitHub Codespaces](https://code.visualstudio.com/docs/remote/codespaces), [vscode.dev](https://code.visualstudio.com/docs/editor/vscode-web).
@@ -192,7 +205,6 @@ Indicators ([live counts](https://analytics.dugganusa.com/api/v1/search/stats)) 
 - Exploit harvester (84 rules, GitHub scanning every 6h)
 - Edge honeypots (30 canary paths on Cloudflare Workers)
 
-Cross-correlated across the whole corpus.
 
 Also available as [STIX 2.1 JSON](https://analytics.dugganusa.com/api/v1/stix-feed), [IP blocklist CSV](https://analytics.dugganusa.com/api/v1/stix-feed/ips.csv), [Domain CSV](https://analytics.dugganusa.com/api/v1/stix-feed/domains.csv), [Hash CSV](https://analytics.dugganusa.com/api/v1/stix-feed/hashes.csv).
 

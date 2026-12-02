@@ -1,528 +1,914 @@
 const vscode = require('vscode');
 const https = require('https');
 
-// IOC regex patterns — matches IPs, domains, SHA256 hashes, CVE IDs
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const DEFAULT_API_URL = 'https://analytics.dugganusa.com/api/v1';
+const REGISTER_URL = 'https://analytics.dugganusa.com/stix/register';
+const PRICING_URL = 'https://analytics.dugganusa.com/pricing';
+
+// Tiers whose key may call REST /search/correlate (requireTier('professional') on the server).
+const PRO_TIERS = new Set(['pro', 'professional', 'enterprise', 'custom', 'internal']);
+
+const LOOKUP_TIMEOUT_MS = 15000; // measured API latency 0.5-4s; see CHANGELOG 1.0.0
+const CACHE_TTL_MS = 5 * 60 * 1000; // successes only; failures are never cached
+const TIER_TTL_MS = 10 * 60 * 1000;
+const TIER_RETRY_MS = 60 * 1000; // a failed tier check is retried sooner
+const MINUTE_LIMIT_BACKOFF_MS = 60 * 1000;
+
+// Automatic per-scan caps on lookups that use the key's daily allowance. CVE lookups (public
+// CISA KEV search) and cached answers do not count.
+const AUTO_CAP_PRO = 20;
+const AUTO_CAP_FREE = 5;
+const WORKSPACE_MULTIPLIER_PRO = 10;
+const WORKSPACE_MULTIPLIER_FREE = 2;
+
+// IOC regex patterns used for scanning a file.
 const PATTERNS = {
   ipv4: /\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b/g,
   domain: /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|ai|dev|xyz|info|biz|co|me|app|cloud|online|site|tech|ru|cn|ir|kp)\b/gi,
   sha256: /\b[a-fA-F0-9]{64}\b/g,
-  cve: /CVE-\d{4}-\d{4,7}/gi,
+  cve: /\bCVE-\d{4}-\d{4,7}\b/gi,
   onion: /\b[a-z2-7]{56}\.onion\b/g,
 };
 
-// Skip common false-positive IPs
+// Public DNS resolvers: never flagged (CLAUDE.md), and never worth a lookup.
 const SKIP_IPS = new Set([
-  '0.0.0.0', '127.0.0.1', '255.255.255.255', '10.0.0.1',
-  '192.168.0.1', '192.168.1.1', '172.16.0.1', '8.8.8.8', '8.8.4.4',
-  '1.1.1.1', '1.0.0.1',
+  '8.8.8.8', '8.8.4.4', '1.1.1.1', '1.0.0.1', '9.9.9.9', '149.112.112.112',
+  '208.67.222.222', '208.67.220.220',
 ]);
 
-// Skip common false-positive domains
 const SKIP_DOMAINS = new Set([
-  'github.com', 'google.com', 'microsoft.com', 'example.com',
-  'localhost', 'dugganusa.com', 'analytics.dugganusa.com',
-  'aipmsec.com', 'npmjs.com', 'nodejs.org', 'w3.org',
+  'github.com', 'google.com', 'microsoft.com', 'example.com', 'example.net', 'example.org',
+  'localhost', 'dugganusa.com', 'analytics.dugganusa.com', 'docs.dugganusa.com', 'www.dugganusa.com',
+  'aipmsec.com', 'npmjs.com', 'nodejs.org', 'w3.org', 'www.w3.org',
   'schema.org', 'mozilla.org', 'apache.org', 'cloudflare.com',
 ]);
 
-const diagnosticCollection = vscode.languages.createDiagnosticCollection('dugganusa');
-const iocCache = new Map(); // cache lookups to avoid redundant API calls
+// ---------------------------------------------------------------------------
+// Indicator classification
+// ---------------------------------------------------------------------------
+
+function ipv4Octets(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const o = m.slice(1).map(Number);
+  return o.some((x) => x > 255) ? null : o;
+}
 
 /**
- * Run a regex against text and return all matches with their indices.
- * Uses matchAll to avoid triggering security hooks on the word "exec".
+ * Private, loopback, link-local, CGNAT, documentation, benchmarking, multicast, reserved and
+ * broadcast addresses, plus public resolvers. These are never indicators.
  */
+function isNonRoutableOrSkipped(ip) {
+  if (SKIP_IPS.has(ip)) return true;
+  const o = ipv4Octets(ip);
+  if (!o) return true;
+  const [a, b, c] = o;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast, reserved, broadcast
+  return false;
+}
+
+function isSkippedDomain(d) {
+  const v = d.toLowerCase();
+  if (SKIP_DOMAINS.has(v)) return true;
+  return /(^|\.)example\.(com|net|org)$/.test(v);
+}
+
+/**
+ * Classify a single value (a selection, or one regex match). Returns
+ * 'ipv4' | 'domain' | 'sha256' | 'sha1' | 'md5' | 'cve' | 'onion' | null.
+ */
+function classifyIndicator(raw) {
+  const v = String(raw || '').trim();
+  if (!v || v.length > 300) return null;
+  if (ipv4Octets(v)) return 'ipv4';
+  if (/^CVE-\d{4}-\d{4,7}$/i.test(v)) return 'cve';
+  if (/^[a-f0-9]{64}$/i.test(v)) return 'sha256';
+  if (/^[a-f0-9]{40}$/i.test(v)) return 'sha1';
+  if (/^[a-f0-9]{32}$/i.test(v)) return 'md5';
+  if (/^[a-z2-7]{56}\.onion$/i.test(v)) return 'onion';
+  if (/^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i.test(v)) return 'domain';
+  return null;
+}
+
+function normalizeValue(value, type) {
+  const v = String(value).trim();
+  if (type === 'cve') return v.toUpperCase();
+  if (type === 'ipv4') return v;
+  return v.toLowerCase();
+}
+
 function findAllMatches(text, pattern) {
   const results = [];
-  for (const m of text.matchAll(pattern)) {
-    results.push({ value: m[0], index: m.index });
-  }
+  for (const m of text.matchAll(pattern)) results.push({ value: m[0], index: m.index });
   return results;
 }
 
 /**
- * Extract all IOC candidates from document text.
- * Returns array of { value, type, range }
+ * Extract IOC candidates from a document. Returns [{ value, type, range }], deduplicated by
+ * normalized value (first occurrence's range kept).
  */
 function extractIOCs(document) {
   const text = document.getText();
   const iocs = [];
-
   for (const [type, regex] of Object.entries(PATTERNS)) {
-    const matches = findAllMatches(text, regex);
-    for (const match of matches) {
+    for (const match of findAllMatches(text, regex)) {
       const value = match.value;
-
-      // Skip known-safe values
-      if (type === 'ipv4' && SKIP_IPS.has(value)) continue;
-      if (type === 'domain' && SKIP_DOMAINS.has(value.toLowerCase())) continue;
-
-      const startPos = document.positionAt(match.index);
-      const endPos = document.positionAt(match.index + value.length);
-      const range = new vscode.Range(startPos, endPos);
-
+      if (type === 'ipv4' && isNonRoutableOrSkipped(value)) continue;
+      if (type === 'domain' && isSkippedDomain(value)) continue;
+      const range = new vscode.Range(
+        document.positionAt(match.index),
+        document.positionAt(match.index + value.length)
+      );
       iocs.push({ value, type, range });
     }
   }
-
-  // Deduplicate by value (keep first occurrence's range for diagnostics)
   const seen = new Set();
-  return iocs.filter(ioc => {
-    if (seen.has(ioc.value)) return false;
-    seen.add(ioc.value);
+  return iocs.filter((ioc) => {
+    const key = normalizeValue(ioc.value, ioc.type);
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }
 
+// ---------------------------------------------------------------------------
+// Result constructors
+//
+// Every lookup resolves to exactly one of:
+//   found      we hold the indicator (a detection) - Warning diagnostic
+//              (kind 'kev' for a CVE in CISA KEV - Information diagnostic)
+//   reference  a record exists but it is NOT a detection: reference-only, subdomain of a listed
+//              host, inside a range we carry, historical/unpromoted/unpublished record
+//              - Information diagnostic, never counted as a threat, never counted as clean
+//   not-found  a complete, successful answer with no record
+//   unknown    anything else. Never rendered as clean, never cached.
+// ---------------------------------------------------------------------------
+
+function clean(s, max = 160) {
+  if (s === null || s === undefined) return '';
+  // Third-party data: strip control characters, collapse whitespace, cap length.
+  return String(s).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function found(detail, extra = {}) {
+  return { ok: true, status: 'found', found: true, detail, ...extra };
+}
+function reference(detail, extra = {}) {
+  return { ok: true, status: 'reference', found: false, detail, ...extra };
+}
+function notFound(detail, extra = {}) {
+  return { ok: true, status: 'not-found', found: false, detail, ...extra };
+}
+function unknown(reason, error) {
+  return { ok: false, status: 'unknown', found: false, reason, error };
+}
+
+function describeRecord(r) {
+  if (!r || typeof r !== 'object') return '';
+  const parts = [];
+  const family = clean(r.malware_family, 80) || clean(r.threat_type, 80);
+  if (family) parts.push(family);
+  const actor = clean(r.actor, 80);
+  if (actor) parts.push('actor: ' + actor);
+  const conf = typeof r.confidence === 'number' ? r.confidence
+    : typeof r.max_confidence === 'number' ? r.max_confidence : null;
+  if (conf !== null) parts.push('confidence ' + Math.round(conf));
+  const source = clean(r.source, 80);
+  if (source) parts.push('source: ' + source);
+  return parts.join(', ');
+}
+
+/** Interpret a /search/correlate result (REST `data`, or the MCP correlate tool's JSON). */
+function interpretCorrelate(d) {
+  if (!d || typeof d !== 'object' || typeof d.held !== 'boolean') {
+    return unknown('parse', 'unexpected response shape');
+  }
+  if (d.held === true) {
+    if (d.held_basis === 'reference-only' || d.strength === 'reference-only') {
+      return reference('named only in collected proof-of-concept code or cited research; a reference, not a detection');
+    }
+    const rec = (d.correlations && Array.isArray(d.correlations.iocs) && d.correlations.iocs[0]) || d.node || {};
+    const parts = [];
+    const what = describeRecord(rec);
+    if (what) parts.push(what);
+    if (d.attribution) parts.push('attribution: ' + clean(d.attribution, 30));
+    if (d.held_basis) parts.push('basis: ' + clean(d.held_basis, 30));
+    if (Array.isArray(d.held_in) && d.held_in.length) parts.push('held in: ' + d.held_in.map((x) => clean(x, 30)).join(', '));
+    if (d.strength) parts.push('strength: ' + clean(d.strength, 30));
+    return found('listed by DugganUSA' + (parts.length ? ' (' + parts.join('; ') + ')' : ''));
+  }
+  // Not held. An incomplete answer is UNKNOWN, whatever else it says.
+  if (d.incomplete === true || d.strength === 'unknown' || d.held_basis === 'unknown') {
+    return unknown('incomplete', 'the lookup was incomplete (a lane timed out or hit its cap)');
+  }
+  if (d.parent && typeof d.parent === 'object') {
+    const p = d.parent;
+    return reference('no record of its own; subdomain of a listed host ' + clean(p.domain, 120) +
+      (describeRecord(p) ? ' (' + describeRecord(p) + ')' : '') + '. An inference, not a detection');
+  }
+  if (d.block_coverage === true) {
+    const cidr = d.covered_by && clean(d.covered_by.cidr, 50);
+    return reference('not listed itself; inside a range our feed carries' + (cidr ? ' (' + cidr + ')' : '') +
+      '. Block coverage, not a detection of this indicator');
+  }
+  if (d.recorded_unpromoted) {
+    return reference('one unpromoted edge record (a request a third party can induce); not listed, not a block reason');
+  }
+  const n = d.neighbors && d.neighbors.count;
+  const nb = (n && n !== 0 && d.neighbors.basis_reliable !== false)
+    ? '; ' + clean(String(n), 10) + ' listed neighbor(s) in the same ' + (d.neighbors.basis === 'v4_24' ? '/24' : 'registrable domain')
+    : '';
+  return notFound('no DugganUSA record' + nb);
+}
+
+/** Interpret the MCP enrich-ioc tool's JSON (used for hashes and .onion on non-Pro keys). */
+function interpretEnrich(r) {
+  if (!r || typeof r !== 'object' || typeof r.found !== 'boolean') {
+    return unknown('parse', 'unexpected response shape');
+  }
+  if (r.found === true) {
+    if (r.historical === true || r.unpromoted === true || r.published === false || r.vouched === false) {
+      return reference('a record exists but it is not a listing (' +
+        (r.historical === true ? 'historical, unverified' : r.unpromoted === true ? 'unpromoted edge record' : 'never published as a block') +
+        '); not a detection');
+    }
+    const parts = [];
+    const what = describeRecord(r);
+    if (what) parts.push(what);
+    if (r.attribution) parts.push('attribution: ' + clean(r.attribution, 30));
+    return found('listed by DugganUSA' + (parts.length ? ' (' + parts.join('; ') + ')' : ''));
+  }
+  if (r.incomplete === true) return unknown('incomplete', 'the lookup was incomplete');
+  if (r.parent_match && typeof r.parent_match === 'object') {
+    return reference('no record of its own; subdomain of a listed host ' + clean(r.parent_match.domain, 120) +
+      '. An inference, not a detection');
+  }
+  if (r.covered_by_cidr && typeof r.covered_by_cidr === 'object') {
+    return reference('not listed itself; inside a range our feed carries (' + clean(r.covered_by_cidr.cidr, 50) +
+      '). Block coverage, not a detection');
+  }
+  return notFound('no DugganUSA record');
+}
+
+/** Interpret the public CISA KEV search. The search is fuzzy: only an exact cveID counts. */
+function interpretKev(json, cve) {
+  const list = json && json.success === true && json.data && json.data.vulnerabilities;
+  if (!Array.isArray(list)) return unknown('parse', 'unexpected response shape');
+  const want = cve.toUpperCase();
+  const hit = list.find((v) => v && typeof v.cveID === 'string' && v.cveID.toUpperCase() === want);
+  if (!hit) return notFound('not in the CISA Known Exploited Vulnerabilities catalog');
+  const parts = [];
+  if (hit.vendor || hit.product) parts.push(clean([hit.vendor, hit.product].filter(Boolean).join(' '), 100));
+  if (hit.dateAdded) parts.push('added ' + clean(hit.dateAdded, 12));
+  if (hit.ransomwareUse === 'Known') parts.push('known ransomware use');
+  return found('in CISA KEV: known exploited' + (parts.length ? ' (' + parts.join('; ') + ')' : ''), { kind: 'kev' });
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
 /**
- * Look up an IOC against the DugganUSA API.
- *
- * Returns a TRI-STATE result, matching dugganusa-scanner-core v1.3.0:
- *   { ok: true,  status: 'found',     found: true,  hits, data }
- *   { ok: true,  status: 'not-found', found: false }
- *   { ok: false, status: 'unknown',   found: false, error }
- *
- * `found` alone is NOT sufficient to conclude an indicator is clean. Every error
- * path here used to resolve a bare { found: false } -- byte-identical to a
- * verified-clean lookup -- so an expired API key, a rate limit, a 5xx outage, or
- * the 5s timeout all silently rendered as "clean". Absence of evidence is not
- * evidence of safety; callers must check `ok` before reporting a clean result.
+ * One request. Resolves { ok:true, status, headers, body } for any HTTP response, or
+ * { ok:false, error, timeout } on network failure/timeout. Settles exactly once.
  */
-async function lookupIOC(value, apiKey, apiUrl) {
-  // Check cache first (TTL: 5 minutes)
-  const cached = iocCache.get(value);
-  if (cached && Date.now() - cached.ts < 300000) return cached.result;
-
+function httpRequest(method, url, { headers = {}, body = null, timeoutMs = LOOKUP_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    const searchUrl = new URL(apiUrl + '/search/correlate');
-    searchUrl.searchParams.set('q', value);
-
-    const headers = {};
-    if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-
-    // Failures are deliberately NOT written to iocCache -- caching an "unknown"
-    // would pin a wrong verdict for the full 5-minute TTL after the API recovered.
-    const fail = (reason) => resolve({ ok: false, status: 'unknown', found: false, error: reason });
-
-    const req = https.get(searchUrl.toString(), { headers }, (res) => {
-      let body = '';
-      res.on('data', chunk => body += chunk);
-      res.on('end', () => {
-        // A non-2xx response (401 expired/missing key, 429 rate limit, 5xx
-        // outage) still carries a parseable JSON error body. Parsing it and
-        // reading the absent `correlations` as "no hits" is precisely how an
-        // outage used to read as clean. Treat it as a failed lookup.
-        if (res.statusCode < 200 || res.statusCode >= 300) return fail('HTTP ' + res.statusCode);
-        try {
-          const json = JSON.parse(body);
-          const correlations = json.data?.correlations || {};
-          const totalHits = Object.values(correlations)
-            .reduce((sum, hits) => sum + (Array.isArray(hits) ? hits.length : 0), 0);
-
-          const result = totalHits > 0
-            ? { ok: true, status: 'found', found: true, hits: totalHits, data: correlations }
-            : { ok: true, status: 'not-found', found: false };
-
-          iocCache.set(value, { ts: Date.now(), result });
-          resolve(result);
-        } catch {
-          fail('invalid JSON response');
-        }
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+    let req;
+    try {
+      const h = { ...headers, 'User-Agent': 'dugganusa-vscode' };
+      if (body !== null) {
+        h['Content-Type'] = 'application/json';
+        h['Content-Length'] = Buffer.byteLength(body);
+      }
+      req = https.request(url, { method, headers: h }, (res) => {
+        let data = '';
+        res.setEncoding && res.setEncoding('utf8');
+        res.on('data', (c) => {
+          data += c;
+          if (data.length > 2 * 1024 * 1024) { req.destroy(); done({ ok: false, error: 'response too large' }); }
+        });
+        res.on('end', () => done({ ok: true, status: res.statusCode, headers: res.headers || {}, body: data }));
+        res.on('error', (e) => done({ ok: false, error: (e && e.message) || 'response error' }));
       });
+    } catch (e) {
+      return done({ ok: false, error: (e && e.message) || 'request failed' });
+    }
+    req.on('error', (e) => done({ ok: false, error: (e && (e.message || e.code)) || 'request failed' }));
+    req.setTimeout(timeoutMs, () => {
+      done({ ok: false, error: 'timeout after ' + Math.round(timeoutMs / 1000) + 's', timeout: true });
+      req.destroy();
     });
-    req.on('error', (e) => fail(e.message || e.code || 'request failed'));
-    // 15s, raised from 5s. Measured /search/correlate latency runs ~0.5-4s, so a
-    // 5s bound tripped on healthy responses. That was harmless while a timeout
-    // silently read as "clean"; now that it correctly surfaces as "unverified",
-    // too tight a bound would cry wolf on every slow-but-fine lookup and teach
-    // users to ignore the warning -- which would recreate the fail-open defect
-    // socially rather than technically.
-    req.setTimeout(15000, () => { req.destroy(); fail('timeout after 15s'); });
+    if (body !== null) req.write(body);
+    req.end();
   });
 }
 
-/**
- * Build a human-readable summary from correlation data.
- */
-function summarizeCorrelation(data) {
-  const parts = [];
-  for (const [index, hits] of Object.entries(data)) {
-    if (!Array.isArray(hits) || !hits.length) continue;
-    const first = hits[0];
-    if (index === 'iocs') {
-      const family = first.malware_family || first.threat_type || 'unknown';
-      const source = first.source || '?';
-      parts.push('IOC: ' + family + ' (via ' + source + ')');
-    } else if (index === 'block_events') {
-      parts.push('Blocked ' + hits.length + 'x');
-    } else if (index === 'pulses') {
-      parts.push('In ' + hits.length + ' OTX pulse(s)');
-    } else if (index === 'adversaries') {
-      const name = first.name || '?';
-      parts.push('Adversary: ' + name);
-    } else {
-      parts.push(index + ': ' + hits.length + ' hit(s)');
-    }
-  }
-  return parts.join(' | ') || 'Match found in DugganUSA index';
+function parseJson(text) {
+  try { return { ok: true, value: JSON.parse(text) }; } catch { return { ok: false }; }
+}
+
+// ---------------------------------------------------------------------------
+// Lookup state
+// ---------------------------------------------------------------------------
+
+const state = {
+  cache: new Map(), // key -> { ts, result } (successes only)
+  inflight: new Map(), // key -> Promise
+  tier: null, // { keyId, tier, ts, ttl }
+  limitUntil: 0, // ms epoch: skip metered lookups until then (daily or minute limit)
+  limitKind: null, // 'daily' | 'minute'
+};
+
+function resetState() {
+  state.cache.clear();
+  state.inflight.clear();
+  state.tier = null;
+  state.limitUntil = 0;
+  state.limitKind = null;
+}
+
+function keyId(apiKey) {
+  // Identify a key for cache invalidation without keeping a second copy around in clear.
+  let h = 0;
+  for (let i = 0; i < apiKey.length; i++) h = (h * 31 + apiKey.charCodeAt(i)) | 0;
+  return apiKey.length + ':' + h;
+}
+
+function nextUtcMidnight(now = Date.now()) {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+function noteLimit(kind) {
+  state.limitKind = kind;
+  state.limitUntil = kind === 'daily' ? nextUtcMidnight() : Date.now() + MINUTE_LIMIT_BACKOFF_MS;
 }
 
 /**
- * Scan a document for IOCs and create diagnostics.
+ * The key's tier, from GET /api-keys/verify (does not use the daily allowance).
+ * Returns 'none' (no key), 'invalid' (401), a tier string, or 'unknown' (check failed).
+ * 'unknown' is treated as NOT Pro, so a failed check never sends a free key to a Pro route.
  */
-async function scanDocument(document) {
-  const config = vscode.workspace.getConfiguration('dugganusa');
-  const apiKey = config.get('apiKey', '');
-  const apiUrl = config.get('apiUrl', 'https://analytics.dugganusa.com/api/v1');
+async function getTier(apiKey, apiUrl) {
+  if (!apiKey) return 'none';
+  const id = keyId(apiKey) + '@' + apiUrl;
+  const t = state.tier;
+  if (t && t.keyId === id && Date.now() - t.ts < t.ttl) return t.tier;
+  const r = await httpRequest('GET', apiUrl + '/api-keys/verify', {
+    headers: { Authorization: 'Bearer ' + apiKey }, timeoutMs: 10000,
+  });
+  let tier = 'unknown';
+  if (r.ok && r.status === 401) tier = 'invalid';
+  else if (r.ok && r.status >= 200 && r.status < 300) {
+    const j = parseJson(r.body);
+    if (j.ok && j.value && j.value.valid === true && typeof j.value.tier === 'string') tier = j.value.tier.toLowerCase();
+  }
+  state.tier = { keyId: id, tier, ts: Date.now(), ttl: tier === 'unknown' ? TIER_RETRY_MS : TIER_TTL_MS };
+  return tier;
+}
 
+function setTierCache(apiKey, apiUrl, tier) {
+  state.tier = { keyId: keyId(apiKey) + '@' + apiUrl, tier, ts: Date.now(), ttl: TIER_TTL_MS };
+}
+
+function isProTier(tier) {
+  return PRO_TIERS.has(tier);
+}
+
+/** Map a non-2xx REST response to an unknown result (and note limits). */
+function restFailure(r) {
+  if (r.status === 401) return unknown('auth', 'API key missing or not recognized (HTTP 401)');
+  if (r.status === 403) return unknown('tier', 'this lookup needs a higher tier (HTTP 403)');
+  if (r.status === 429) {
+    const j = parseJson(r.body);
+    const daily = j.ok && j.value && /daily/i.test(String(j.value.error || ''));
+    noteLimit(daily ? 'daily' : 'minute');
+    return unknown('limit', daily ? 'daily query limit reached (HTTP 429)' : 'rate limited (HTTP 429)');
+  }
+  return unknown('http', 'HTTP ' + r.status);
+}
+
+// --- Lanes -----------------------------------------------------------------
+
+async function lookupRestCorrelate(value, apiKey, apiUrl) {
+  const url = new URL(apiUrl + '/search/correlate');
+  url.searchParams.set('q', value);
+  const r = await httpRequest('GET', url.toString(), { headers: { Authorization: 'Bearer ' + apiKey } });
+  if (!r.ok) return unknown(r.timeout ? 'timeout' : 'network', r.error);
+  if (r.status < 200 || r.status >= 300) return restFailure(r);
+  const j = parseJson(r.body);
+  if (!j.ok) return unknown('parse', 'invalid JSON response');
+  if (!j.value || j.value.success !== true) return unknown('parse', 'response did not report success');
+  return interpretCorrelate(j.value.data);
+}
+
+let rpcId = 0;
+async function lookupMcp(tool, value, apiKey, apiUrl) {
+  const body = JSON.stringify({
+    jsonrpc: '2.0', id: ++rpcId, method: 'tools/call',
+    params: { name: tool, arguments: { indicator: value } },
+  });
+  const r = await httpRequest('POST', apiUrl + '/mcp', { headers: { Authorization: 'Bearer ' + apiKey }, body });
+  if (!r.ok) return unknown(r.timeout ? 'timeout' : 'network', r.error);
+  if (r.status === 401) return unknown('auth', 'API key not recognized (HTTP 401)');
+  if (r.status === 429) { noteLimit('minute'); return unknown('limit', 'rate limited (HTTP 429)'); }
+  if (r.status < 200 || r.status >= 300) return unknown('http', 'HTTP ' + r.status);
+  const j = parseJson(r.body);
+  if (!j.ok || !j.value || typeof j.value !== 'object') return unknown('parse', 'invalid JSON response');
+  const rpc = j.value;
+  if (rpc.error) {
+    if (rpc.error.code === -32001) return unknown('auth', 'API key not recognized');
+    return unknown('api', clean(rpc.error.message, 120) || 'lookup error');
+  }
+  const res = rpc.result;
+  if (!res || !Array.isArray(res.content) || !res.content[0] || typeof res.content[0].text !== 'string') {
+    return unknown('parse', 'unexpected response shape');
+  }
+  if (res.isError === true) {
+    if (/daily limit/i.test(res.content[0].text)) {
+      noteLimit('daily');
+      return unknown('limit', 'daily lookup limit reached');
+    }
+    return unknown('api', clean(res.content[0].text, 120) || 'lookup error');
+  }
+  const inner = parseJson(res.content[0].text);
+  if (!inner.ok) return unknown('parse', 'invalid JSON in tool result');
+  return tool === 'correlate' ? interpretCorrelate(inner.value) : interpretEnrich(inner.value);
+}
+
+async function lookupKev(cve, apiUrl) {
+  const url = new URL(apiUrl + '/threat-intel/kev/search');
+  url.searchParams.set('q', '"' + cve + '"');
+  url.searchParams.set('limit', '20');
+  // Public, anonymous route: no key is sent and no allowance is used.
+  const r = await httpRequest('GET', url.toString());
+  if (!r.ok) return unknown(r.timeout ? 'timeout' : 'network', r.error);
+  if (r.status < 200 || r.status >= 300) return restFailure(r);
+  const j = parseJson(r.body);
+  if (!j.ok) return unknown('parse', 'invalid JSON response');
+  return interpretKev(j.value, cve);
+}
+
+/** True when a lookup of this type uses the key's daily allowance. */
+function isMetered(type) {
+  return type !== 'cve';
+}
+
+function cacheKey(value, type) {
+  return type + ':' + normalizeValue(value, type);
+}
+
+function cachedResult(value, type) {
+  const c = state.cache.get(cacheKey(value, type));
+  if (c && Date.now() - c.ts < CACHE_TTL_MS) return c.result;
+  return null;
+}
+
+/**
+ * Look up one indicator. opts: { apiKey, apiUrl, type?, force? }.
+ * force (interactive lookups) still tries after a limit was seen; scans do not.
+ * Successful answers (ok:true) are cached for 5 minutes; failures never are.
+ * Concurrent lookups of the same value share one request.
+ */
+async function lookupIOC(value, opts = {}) {
+  const apiKey = opts.apiKey || '';
+  const apiUrl = (opts.apiUrl || DEFAULT_API_URL).replace(/\/+$/, '');
+  const type = opts.type || classifyIndicator(value);
+  if (!type) return unknown('unsupported', 'not an IP, domain, hash or CVE');
+  const v = normalizeValue(value, type);
+  const key = cacheKey(v, type);
+  const cached = cachedResult(v, type);
+  if (cached) return cached;
+  if (state.inflight.has(key)) return state.inflight.get(key);
+
+  const run = (async () => {
+    if (type === 'cve') return lookupKev(v, apiUrl);
+    if (!apiKey) return unknown('nokey', 'no API key configured');
+    if (!opts.force && state.limitUntil > Date.now()) {
+      return unknown('limit', state.limitKind === 'daily' ? 'daily lookup limit reached' : 'rate limited, retry shortly');
+    }
+    const tier = await getTier(apiKey, apiUrl);
+    if (tier === 'invalid') return unknown('auth', 'API key not recognized (HTTP 401)');
+    if (isProTier(tier)) {
+      const r = await lookupRestCorrelate(v, apiKey, apiUrl);
+      if (r.reason !== 'tier') return r;
+      // The key is no longer Pro+: remember that and answer through the lane a free key may use.
+      setTierCache(apiKey, apiUrl, 'free');
+    }
+    const tool = (type === 'ipv4' || type === 'domain') ? 'correlate' : 'enrich-ioc';
+    return lookupMcp(tool, v, apiKey, apiUrl);
+  })();
+
+  state.inflight.set(key, run);
+  let result;
+  try {
+    result = await run;
+  } catch (e) {
+    result = unknown('error', (e && e.message) || 'lookup failed');
+  } finally {
+    state.inflight.delete(key);
+  }
+  if (result && result.ok === true) state.cache.set(key, { ts: Date.now(), result });
+  else if (result && result.reason === 'auth' && apiKey) setTierCache(apiKey, apiUrl, 'invalid');
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// User-facing messages
+// ---------------------------------------------------------------------------
+
+const notified = new Set(); // one notice per reason per session
+
+function notifyFailure(reason, interactive) {
+  if (!interactive && notified.has(reason)) return;
+  if (reason === 'auth' || reason === 'nokey') {
+    notified.add(reason);
+    const msg = reason === 'nokey'
+      ? 'DugganUSA: no API key is set, so indicators cannot be checked. A free key takes 30 seconds.'
+      : 'DugganUSA: the API key was not recognized (HTTP 401). Check it in Settings, or register a free key.';
+    vscode.window.showWarningMessage(msg, 'Get Free API Key', 'Open Settings').then((a) => {
+      if (a === 'Get Free API Key') vscode.env.openExternal(vscode.Uri.parse(REGISTER_URL));
+      else if (a === 'Open Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'dugganusa');
+    });
+  } else if (reason === 'limit') {
+    notified.add(reason);
+    vscode.window.showWarningMessage(
+      'DugganUSA: lookup limit reached' + (state.limitKind === 'daily' ? ' for today (resets 00:00 UTC)' : '') +
+      '. Indicators after this point are NOT verified. Pro raises the daily allowance.',
+      'See Pricing'
+    ).then((a) => { if (a === 'See Pricing') vscode.env.openExternal(vscode.Uri.parse(PRICING_URL)); });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------
+
+const diagnosticCollection = vscode.languages.createDiagnosticCollection('dugganusa');
+let statusBar = null;
+
+function getStatusBar() {
+  if (!statusBar) statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
+  return statusBar;
+}
+
+function readConfig() {
+  const config = vscode.workspace.getConfiguration('dugganusa');
+  return {
+    apiKey: String(config.get('apiKey', '') || '').trim(),
+    apiUrl: String(config.get('apiUrl', DEFAULT_API_URL) || DEFAULT_API_URL).replace(/\/+$/, ''),
+    autoScan: config.get('autoScan', 'auto'),
+    scanOnSave: config.get('scanOnSave', true) !== false,
+    scanOnOpen: config.get('scanOnOpen', true) !== false,
+    maxLookupsPerScan: Number(config.get('maxLookupsPerScan', 0)) || 0,
+  };
+}
+
+/** Lookups-per-scan cap. 0 in settings = automatic, by tier. */
+async function scanCap(cfg, { workspace = false } = {}) {
+  const tier = await getTier(cfg.apiKey, cfg.apiUrl);
+  const pro = isProTier(tier);
+  const per = cfg.maxLookupsPerScan > 0 ? Math.floor(cfg.maxLookupsPerScan) : (pro ? AUTO_CAP_PRO : AUTO_CAP_FREE);
+  if (!workspace) return per;
+  return cfg.maxLookupsPerScan > 0 ? per : per * (pro ? WORKSPACE_MULTIPLIER_PRO : WORKSPACE_MULTIPLIER_FREE);
+}
+
+/** Whether automatic (open/save) scans run. 'auto' = only for Pro/Enterprise keys. */
+async function autoScanEnabled(cfg) {
+  if (cfg.autoScan === 'off') return false;
+  if (!cfg.apiKey) return false;
+  if (cfg.autoScan === 'on') return true;
+  return isProTier(await getTier(cfg.apiKey, cfg.apiUrl));
+}
+
+/**
+ * Scan a document and set diagnostics.
+ * opts.budget: { remaining } shared lookup budget (a workspace scan passes one for all files).
+ * Returns { threats, references, unverified, skipped, checked }.
+ */
+async function scanDocument(document, opts = {}) {
+  const cfg = readConfig();
   const iocs = extractIOCs(document);
+  const tally = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0 };
   if (!iocs.length) {
     diagnosticCollection.set(document.uri, []);
-    return { threats: 0, unverified: 0 };
+    return tally;
   }
+  const budget = opts.budget || { remaining: await scanCap(cfg) };
+  const bar = getStatusBar();
+  bar.text = '$(shield) DugganUSA: checking ' + iocs.length + ' indicator(s)...';
+  bar.show();
 
   const diagnostics = [];
-  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
-  statusBar.text = '$(shield) DugganUSA: scanning ' + iocs.length + ' indicators...';
-  statusBar.show();
-
-  // Batch lookups (max 20 per scan to respect rate limits)
-  const batch = iocs.slice(0, 20);
-  let unverified = 0;
-  for (const ioc of batch) {
-    const result = await lookupIOC(ioc.value, apiKey, apiUrl);
-    // An indicator we could not check is UNKNOWN, not clean. Count it so the
-    // status bar cannot claim "clean" for a scan that never actually completed.
-    if (!result.ok) { unverified++; continue; }
-    if (result.found) {
-      const summary = summarizeCorrelation(result.data);
-      const diag = new vscode.Diagnostic(
-        ioc.range,
-        'DugganUSA: ' + ioc.value + ' — ' + summary +
-          ' (' + result.hits + ' cross-index hits)',
-        vscode.DiagnosticSeverity.Warning
-      );
-      diag.source = 'DugganUSA Threat Intel';
-      diag.code = {
-        value: 'View in DugganUSA',
-        target: vscode.Uri.parse(apiUrl + '/search/correlate?q=' + encodeURIComponent(ioc.value))
-      };
-      diagnostics.push(diag);
+  const failures = new Set();
+  for (const ioc of iocs) {
+    const metered = isMetered(ioc.type) && !cachedResult(ioc.value, ioc.type);
+    if (metered) {
+      if (budget.remaining <= 0) { tally.skipped++; continue; }
+      budget.remaining--;
+    }
+    const result = await lookupIOC(ioc.value, { apiKey: cfg.apiKey, apiUrl: cfg.apiUrl, type: ioc.type });
+    if (!result || result.ok !== true) {
+      tally.unverified++;
+      if (result && result.reason) failures.add(result.reason);
+      continue;
+    }
+    if (result.status === 'found') {
+      const kev = result.kind === 'kev';
+      const d = new vscode.Diagnostic(ioc.range, 'DugganUSA: ' + ioc.value + ' - ' + result.detail,
+        kev ? vscode.DiagnosticSeverity.Information : vscode.DiagnosticSeverity.Warning);
+      d.source = 'DugganUSA Threat Intel';
+      d.code = kev ? 'cisa-kev' : 'listed';
+      diagnostics.push(d);
+      if (kev) tally.references++; else tally.threats++;
+    } else if (result.status === 'reference') {
+      const d = new vscode.Diagnostic(ioc.range, 'DugganUSA: ' + ioc.value + ' - ' + result.detail,
+        vscode.DiagnosticSeverity.Information);
+      d.source = 'DugganUSA Threat Intel';
+      d.code = 'reference';
+      diagnostics.push(d);
+      tally.references++;
+    } else if (result.status === 'not-found') {
+      tally.checked++;
+    } else {
+      tally.unverified++; // defensive: an unrecognized status is never clean
     }
   }
 
   diagnosticCollection.set(document.uri, diagnostics);
-  // Never report "clean" when indicators could not be checked -- that is the
-  // fail-open defect this tri-state exists to prevent.
-  if (diagnostics.length > 0) {
-    statusBar.text = '$(warning) DugganUSA: ' + diagnostics.length + ' threat indicator(s) found' +
-      (unverified ? ' (' + unverified + ' unverified)' : '');
-  } else if (unverified) {
-    statusBar.text = '$(question) DugganUSA: ' + unverified + ' indicator(s) NOT verified (lookup failed)';
-  } else {
-    statusBar.text = '$(shield) DugganUSA: clean';
-  }
-  setTimeout(() => statusBar.dispose(), 10000);
-  // Returned so callers (e.g. the workspace scan) can aggregate unverified
-  // indicators and avoid summarising a partly-failed scan as all clear.
-  return { threats: diagnostics.length, unverified };
+  bar.text = statusText(tally);
+  setTimeout(() => { if (statusBar === bar) bar.hide(); }, 10000);
+  for (const reason of failures) notifyFailure(reason, false);
+  return tally;
 }
 
 /**
- * Check if an IP is a known Tor relay.
+ * Status-bar text. The ONLY clean wording ("no listed indicators") requires zero threats, zero
+ * unverified and zero skipped: every indicator in the file was answered.
  */
-async function checkTorRelay() {
-  const editor = vscode.window.activeTextEditor;
-  if (!editor) return;
-
-  const selection = editor.selection;
-  const ip = editor.document.getText(selection).trim();
-  if (!ip) {
-    vscode.window.showInformationMessage('DugganUSA: Select an IP address to check for Tor relay.');
-    return;
-  }
-
-  const config = vscode.workspace.getConfiguration('dugganusa');
-  const apiKey = config.get('apiKey', '');
-  const apiUrl = config.get('apiUrl', 'https://analytics.dugganusa.com/api/v1');
-
-  vscode.window.withProgress({
-    location: vscode.ProgressLocation.Notification,
-    title: 'DugganUSA: Checking Tor relay status for ' + ip + '...',
-    cancellable: false
-  }, async () => {
-    return new Promise((resolve) => {
-      const searchUrl = new URL(apiUrl + '/tor/relays');
-      searchUrl.searchParams.set('q', ip);
-      searchUrl.searchParams.set('limit', '5');
-
-      const headers = {};
-      if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-
-      const req = https.get(searchUrl.toString(), { headers }, (res) => {
-        let body = '';
-        res.on('data', chunk => body += chunk);
-        res.on('end', () => {
-          // Same fail-open class as lookupIOC: a non-2xx error body parses fine
-          // and yields an empty relay list, which would render as a confident
-          // "is NOT a known Tor relay" when we never actually got an answer.
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            vscode.window.showWarningMessage(
-              'DugganUSA Tor: could not check ' + ip + ' (HTTP ' + res.statusCode +
-              '). NOT verified - this is not a clean result.'
-            );
-            return resolve();
-          }
-          try {
-            const json = JSON.parse(body);
-            // /tor/relays returns { data: { hits: [...] } } and the search is fuzzy, so only an
-            // exact address match is a relay. Reading data.relays || data said "NOT a relay" always.
-            const hits = json.data?.hits || json.data?.relays || [];
-            const relays = Array.isArray(hits) ? hits.filter(h => h.address === ip || h.ip === ip) : [];
-            if (relays.length > 0) {
-              const r = relays[0];
-              const info = [
-                r.nickname ? 'Nickname: ' + r.nickname : null,
-                r.flags ? 'Flags: ' + (Array.isArray(r.flags) ? r.flags.join(', ') : r.flags) : null,
-                r.country ? 'Country: ' + r.country : null,
-                r.as_number || r.asn ? 'ASN: ' + (r.as_number || r.asn) : null,
-                r.bandwidth ? 'Bandwidth: ' + r.bandwidth : null,
-              ].filter(Boolean).join(' | ');
-              vscode.window.showWarningMessage('DugganUSA Tor: ' + ip + ' IS a relay. ' + info);
-            } else {
-              vscode.window.showInformationMessage('DugganUSA Tor: ' + ip + ' is NOT a known Tor relay.');
-            }
-          } catch {
-            vscode.window.showErrorMessage('DugganUSA: Failed to parse Tor relay response.');
-          }
-          resolve();
-        });
-      });
-      req.on('error', () => {
-        vscode.window.showErrorMessage('DugganUSA: Could not reach Tor relay API.');
-        resolve();
-      });
-      req.setTimeout(5000, () => {
-        req.destroy();
-        // Previously resolved silently, which the user reads as "nothing found".
-        vscode.window.showWarningMessage(
-          'DugganUSA Tor: check for ' + ip + ' timed out. NOT verified - this is not a clean result.'
-        );
-        resolve();
-      });
-    });
-  });
+function statusText(t) {
+  const notChecked = t.unverified + t.skipped;
+  const tail = [];
+  if (t.unverified) tail.push(t.unverified + ' NOT verified');
+  if (t.skipped) tail.push(t.skipped + ' not checked (per-scan cap; right-click to look up)');
+  if (t.threats > 0) return '$(warning) DugganUSA: ' + t.threats + ' listed indicator(s)' + (tail.length ? ' (' + tail.join(', ') + ')' : '');
+  if (notChecked > 0) return '$(question) DugganUSA: ' + tail.join(', ');
+  return '$(shield) DugganUSA: no listed indicators (' + (t.checked + t.references) + ' checked)';
 }
 
-/**
- * Look up selected text interactively.
- */
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
 async function lookupSelection() {
   const editor = vscode.window.activeTextEditor;
   if (!editor) return;
-
-  const selection = editor.selection;
-  const text = editor.document.getText(selection).trim();
-  if (!text) {
-    vscode.window.showInformationMessage('DugganUSA: Select an IP, domain, hash, or CVE to look up.');
+  const text = editor.document.getText(editor.selection).trim();
+  const type = classifyIndicator(text);
+  if (!type) {
+    vscode.window.showInformationMessage('DugganUSA: select an IP, domain, hash (SHA256, SHA1, MD5) or CVE to look up.');
     return;
   }
-
-  const config = vscode.workspace.getConfiguration('dugganusa');
-  const apiKey = config.get('apiKey', '');
-  const apiUrl = config.get('apiUrl', 'https://analytics.dugganusa.com/api/v1');
-
-  vscode.window.withProgress({
+  const cfg = readConfig();
+  await vscode.window.withProgress({
     location: vscode.ProgressLocation.Notification,
-    title: 'DugganUSA: Looking up ' + text + '...',
-    cancellable: false
+    title: 'DugganUSA: looking up ' + text + '...',
+    cancellable: false,
   }, async () => {
-    const result = await lookupIOC(text, apiKey, apiUrl);
-    if (result.found) {
-      const summary = summarizeCorrelation(result.data);
-      const action = await vscode.window.showWarningMessage(
-        'DugganUSA: ' + text + ' — ' + summary + ' (' + result.hits + ' hits)',
-        'View in Browser'
-      );
-      if (action === 'View in Browser') {
-        vscode.env.openExternal(vscode.Uri.parse(
-          apiUrl + '/search/correlate?q=' + encodeURIComponent(text)
-        ));
-      }
-    } else if (!result.ok) {
-      // Distinguishable from clean, and shown as a warning rather than an info
-      // toast: the user asked a security question and did not get an answer.
-      vscode.window.showWarningMessage(
-        'DugganUSA: could not check ' + text + ' (' + (result.error || 'lookup failed') +
-        '). NOT verified - this is not a clean result.'
-      );
+    const result = await lookupIOC(text, { apiKey: cfg.apiKey, apiUrl: cfg.apiUrl, type, force: true });
+    const line = 'DugganUSA: ' + text + ' - ';
+    if (result.ok === true && result.status === 'found') {
+      const a = await vscode.window.showWarningMessage(line + result.detail, 'Copy Details');
+      if (a === 'Copy Details') vscode.env.clipboard.writeText(text + ': ' + result.detail);
+    } else if (result.ok === true && result.status === 'reference') {
+      vscode.window.showInformationMessage(line + result.detail + '.');
+    } else if (result.ok === true && result.status === 'not-found') {
+      vscode.window.showInformationMessage(line + result.detail +
+        (type === 'cve' ? '.' : '. No record is not proof of safety.'));
     } else {
-      vscode.window.showInformationMessage(
-        'DugganUSA: ' + text + ' — not found in 1.9M+ IOC index. Clean.'
-      );
+      // The user asked a security question and did not get an answer.
+      vscode.window.showWarningMessage(line + 'could not be checked (' + (result.error || 'lookup failed') +
+        '). NOT verified - this is not a clean result.');
+      notifyFailure(result.reason, true);
     }
   });
 }
 
-/**
- * Prerequisite checks on activation — validates environment before scanning.
- * Cross-platform: uses only Node builtins + VS Code API, no shell or OS-specific paths.
- */
-async function runPrerequisiteChecks() {
-  const config = vscode.workspace.getConfiguration('dugganusa');
-  const apiKey = config.get('apiKey', '');
-  const apiUrl = config.get('apiUrl', 'https://analytics.dugganusa.com/api/v1');
-
-  // 1. Check API key format (if provided)
-  if (apiKey && !apiKey.startsWith('dugusa_')) {
-    vscode.window.showWarningMessage(
-      'DugganUSA: API key format looks wrong (expected "dugusa_..." prefix). ' +
-      'Get a free key at https://analytics.dugganusa.com/stix/register',
-      'Open Registration'
-    ).then(action => {
-      if (action === 'Open Registration') {
-        vscode.env.openExternal(vscode.Uri.parse('https://analytics.dugganusa.com/stix/register'));
-      }
-    });
+async function checkTorRelay() {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) return;
+  const ip = editor.document.getText(editor.selection).trim();
+  if (!ipv4Octets(ip)) {
+    vscode.window.showInformationMessage('DugganUSA: select an IPv4 address to check for a Tor relay.');
+    return;
   }
-
-  // 2. Check API reachability
-  try {
-    const reachable = await new Promise((resolve) => {
-      const req = https.get(apiUrl + '/search/stats', { timeout: 5000 }, (res) => {
-        resolve(res.statusCode === 200);
-      });
-      req.on('error', () => resolve(false));
-      req.on('timeout', () => { req.destroy(); resolve(false); });
-    });
-    if (!reachable) {
-      vscode.window.showWarningMessage(
-        'DugganUSA: Could not reach the API at ' + apiUrl +
-        '. IOC scanning will use cached results only until connectivity is restored.'
-      );
+  const cfg = readConfig();
+  if (!cfg.apiKey) { notifyFailure('nokey', true); return; }
+  await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification,
+    title: 'DugganUSA: checking Tor relay status for ' + ip + '...',
+    cancellable: false,
+  }, async () => {
+    const outcome = await torLookup(ip, cfg);
+    if (outcome.status === 'relay') {
+      vscode.window.showWarningMessage('DugganUSA Tor: ' + ip + ' IS a relay. ' + outcome.detail);
+    } else if (outcome.status === 'not-relay') {
+      vscode.window.showInformationMessage('DugganUSA Tor: ' + ip + ' is NOT a known Tor relay.');
+    } else {
+      vscode.window.showWarningMessage('DugganUSA Tor: could not check ' + ip + ' (' + outcome.error +
+        '). NOT verified - this is not a clean result.');
+      notifyFailure(outcome.reason, true);
     }
-  } catch {
-    // Non-fatal — extension works with cache
+  });
+}
+
+/** Tor lookup. Returns { status: 'relay' | 'not-relay' | 'unknown', detail?, error?, reason? }. */
+async function torLookup(ip, cfg) {
+  const url = new URL(cfg.apiUrl + '/tor/relays');
+  url.searchParams.set('q', ip);
+  url.searchParams.set('limit', '50');
+  const r = await httpRequest('GET', url.toString(), { headers: { Authorization: 'Bearer ' + cfg.apiKey } });
+  if (!r.ok) return { status: 'unknown', error: r.error, reason: r.timeout ? 'timeout' : 'network' };
+  if (r.status < 200 || r.status >= 300) {
+    const f = restFailure(r);
+    return { status: 'unknown', error: f.error, reason: f.reason };
   }
+  const j = parseJson(r.body);
+  if (!j.ok) return { status: 'unknown', error: 'invalid JSON response', reason: 'parse' };
+  // /tor/relays returns { data: { hits: [...] } } and the search is fuzzy, so only an exact
+  // address match is a relay. A missing hits array is UNKNOWN, never "not a relay".
+  const hits = j.value && j.value.success === true && j.value.data && j.value.data.hits;
+  if (!Array.isArray(hits)) return { status: 'unknown', error: 'unexpected response shape', reason: 'parse' };
+  const relays = hits.filter((h) => h && (h.address === ip || h.ip === ip));
+  if (!relays.length) return { status: 'not-relay' };
+  const x = relays[0];
+  const info = [
+    x.nickname ? 'Nickname: ' + clean(x.nickname, 40) : null,
+    x.flags ? 'Flags: ' + clean(Array.isArray(x.flags) ? x.flags.join(', ') : x.flags, 120) : null,
+    x.country ? 'Country: ' + clean(x.country, 40) : null,
+    (x.as_number || x.asn) ? 'ASN: ' + clean(x.as_number || x.asn, 80) : null,
+    x.snapshotDate ? 'Seen: ' + clean(x.snapshotDate, 30) : null,
+  ].filter(Boolean).join(' | ');
+  return { status: 'relay', detail: info };
+}
 
-  // 3. First-run welcome
-  const hasSeenWelcome = context.globalState.get('dugganusa.welcomed', false);
-  if (!hasSeenWelcome) {
-    const action = await vscode.window.showInformationMessage(
-      'DugganUSA Threat Intel Scanner installed! ' +
-      'Scans code for IPs, domains, hashes, and CVEs against 1.9M+ indicators. ' +
-      (apiKey ? 'API key configured.' : 'Register a free API key in Settings — the feed is API-key-enforced.'),
-      apiKey ? 'Got it' : 'Get Free API Key',
-      'Open Settings'
-    );
-    if (action === 'Get Free API Key') {
-      vscode.env.openExternal(vscode.Uri.parse('https://analytics.dugganusa.com/stix/register'));
-    } else if (action === 'Open Settings') {
-      vscode.commands.executeCommand('workbench.action.openSettings', 'dugganusa');
-    }
-    context.globalState.update('dugganusa.welcomed', true);
+async function scanWorkspace() {
+  const cfg = readConfig();
+  if (!cfg.apiKey) notifyFailure('nokey', true);
+  const files = await vscode.workspace.findFiles(
+    '**/*.{js,ts,py,json,yml,yaml,conf,cfg,ini,env,md,txt}', '**/node_modules/**', 50
+  );
+  const budget = { remaining: await scanCap(cfg, { workspace: true }) };
+  const total = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0 };
+  for (const file of files) {
+    const doc = await vscode.workspace.openTextDocument(file);
+    const t = await scanDocument(doc, { budget });
+    for (const k of Object.keys(total)) total[k] += t[k] || 0;
+  }
+  const summary = 'DugganUSA: scanned ' + files.length + ' file(s). ' + total.threats + ' listed indicator(s).';
+  if (total.unverified || total.skipped) {
+    vscode.window.showWarningMessage(summary + ' ' +
+      (total.unverified ? total.unverified + ' could NOT be checked. ' : '') +
+      (total.skipped ? total.skipped + ' not checked (lookup cap for this scan). ' : '') +
+      'Those are unverified, not clean.');
+  } else if (total.threats) {
+    vscode.window.showWarningMessage(summary);
+  } else {
+    vscode.window.showInformationMessage(summary);
   }
 }
 
+// ---------------------------------------------------------------------------
+// Activation
+// ---------------------------------------------------------------------------
+
+async function runPrerequisiteChecks(context) {
+  const cfg = readConfig();
+
+  if (cfg.apiKey && !cfg.apiKey.startsWith('dugusa_')) {
+    vscode.window.showWarningMessage(
+      'DugganUSA: API key format looks wrong (expected a "dugusa_" prefix). Get a free key at ' + REGISTER_URL,
+      'Open Registration'
+    ).then((a) => { if (a === 'Open Registration') vscode.env.openExternal(vscode.Uri.parse(REGISTER_URL)); });
+  }
+
+  // Reachability: /search/stats is anonymous and does not use the allowance.
+  const r = await httpRequest('GET', cfg.apiUrl + '/search/stats', { timeoutMs: 5000 });
+  if (!r.ok || r.status !== 200) {
+    vscode.window.showWarningMessage(
+      'DugganUSA: could not reach the API at ' + cfg.apiUrl + '. Lookups will report NOT verified until it is reachable.'
+    );
+  }
+
+  if (!context.globalState.get('dugganusa.welcomed', false)) {
+    const action = await vscode.window.showInformationMessage(
+      'DugganUSA Threat Intel Scanner installed. It checks IPs, domains, hashes and CVEs in your code against the DugganUSA Feed. ' +
+      (cfg.apiKey ? 'API key configured.' : 'Lookups need an API key; a free key takes 30 seconds.'),
+      cfg.apiKey ? 'Got it' : 'Get Free API Key',
+      'Open Settings'
+    );
+    if (action === 'Get Free API Key') vscode.env.openExternal(vscode.Uri.parse(REGISTER_URL));
+    else if (action === 'Open Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'dugganusa');
+    context.globalState.update('dugganusa.welcomed', true);
+  }
+
+  // Tell a free-key user once why automatic scans are off.
+  if (cfg.apiKey && cfg.autoScan === 'auto' && !context.globalState.get('dugganusa.autoScanNotice', false)) {
+    const tier = await getTier(cfg.apiKey, cfg.apiUrl);
+    if (tier !== 'invalid' && !isProTier(tier)) {
+      context.globalState.update('dugganusa.autoScanNotice', true);
+      const a = await vscode.window.showInformationMessage(
+        'DugganUSA: automatic scanning on open and save is off for free keys, so one file cannot use up your daily ' +
+        'allowance. Right-click > "DugganUSA: Look Up Selected Text" or run "Scan Current File" at any time.',
+        'Turn On Anyway', 'See Pricing'
+      );
+      if (a === 'Turn On Anyway') {
+        vscode.workspace.getConfiguration('dugganusa').update('autoScan', 'on', vscode.ConfigurationTarget.Global);
+      } else if (a === 'See Pricing') {
+        vscode.env.openExternal(vscode.Uri.parse(PRICING_URL));
+      }
+    }
+  }
+}
+
+async function autoScan(doc, trigger) {
+  if (!doc || !doc.uri || doc.uri.scheme !== 'file') return;
+  const cfg = readConfig();
+  if (trigger === 'open' && !cfg.scanOnOpen) return;
+  if (trigger === 'save' && !cfg.scanOnSave) return;
+  if (!(await autoScanEnabled(cfg))) return;
+  await scanDocument(doc);
+}
+
 function activate(context) {
-  console.log('DugganUSA Threat Intel Scanner activated');
+  runPrerequisiteChecks(context).catch(() => { /* non-fatal */ });
 
-  // Run prerequisite checks (non-blocking)
-  runPrerequisiteChecks();
+  const openPage = (url) => {
+    Promise.resolve(vscode.commands.executeCommand('simpleBrowser.api.open', vscode.Uri.parse(url)))
+      .catch(() => vscode.env.openExternal(vscode.Uri.parse(url)));
+  };
 
-  const config = vscode.workspace.getConfiguration('dugganusa');
-
-  // Register commands
   context.subscriptions.push(
     vscode.commands.registerCommand('dugganusa.scanFile', () => {
       const editor = vscode.window.activeTextEditor;
-      if (editor) scanDocument(editor.document);
+      if (!editor) return;
+      if (!readConfig().apiKey) notifyFailure('nokey', true);
+      return scanDocument(editor.document);
     }),
-    vscode.commands.registerCommand('dugganusa.scanWorkspace', async () => {
-      const files = await vscode.workspace.findFiles(
-        '**/*.{js,ts,py,json,yml,yaml,conf,cfg,ini,env,md,txt}',
-        '**/node_modules/**', 50
-      );
-      let totalHits = 0;
-      let totalUnverified = 0;
-      for (const file of files) {
-        const doc = await vscode.workspace.openTextDocument(file);
-        const res = await scanDocument(doc);
-        totalHits += (diagnosticCollection.get(doc.uri) || []).length;
-        totalUnverified += (res && res.unverified) || 0;
-      }
-      // A scan with unverified indicators is an incomplete scan, not a clean
-      // one. Report it as a warning so "0 found" cannot be misread as "safe".
-      const summary = 'DugganUSA: Scanned ' + files.length + ' files. ' +
-        totalHits + ' threat indicator(s) found.';
-      if (totalUnverified) {
-        vscode.window.showWarningMessage(
-          summary + ' ' + totalUnverified + ' indicator(s) could NOT be checked (lookup failed) - ' +
-          'these are unverified, not clean.'
-        );
-      } else {
-        vscode.window.showInformationMessage(summary);
-      }
-    }),
+    vscode.commands.registerCommand('dugganusa.scanWorkspace', scanWorkspace),
     vscode.commands.registerCommand('dugganusa.lookupSelection', lookupSelection),
     vscode.commands.registerCommand('dugganusa.checkTorRelay', checkTorRelay),
     vscode.commands.registerCommand('dugganusa.aipmAudit', async () => {
+      const norm = (v) => v.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '');
       const domain = await vscode.window.showInputBox({
         prompt: 'Enter a domain to audit with AIPM',
         placeHolder: 'yourcompany.com',
-        validateInput: (v) => {
-          const d = v.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '');
-          return d && d.includes('.') ? null : 'Enter a valid domain (e.g. google.com)';
-        }
+        validateInput: (v) => (norm(v) && norm(v).includes('.') ? null : 'Enter a valid domain (e.g. google.com)'),
       });
       if (!domain) return;
-      const clean = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '');
-      // Open AIPM audit inside VS Code using Simple Browser
-      const auditUrl = 'https://aipmsec.com/audit.html?domain=' + encodeURIComponent(clean);
-      try {
-        await vscode.commands.executeCommand('simpleBrowser.api.open', vscode.Uri.parse(auditUrl));
-      } catch {
-        // Fallback to external browser if Simple Browser not available
-        vscode.env.openExternal(vscode.Uri.parse(auditUrl));
-      }
+      openPage('https://aipmsec.com/audit.html?domain=' + encodeURIComponent(norm(domain)));
     }),
-    vscode.commands.registerCommand('dugganusa.openStixFeed', () => {
-      try {
-        vscode.commands.executeCommand('simpleBrowser.api.open',
-          vscode.Uri.parse('https://analytics.dugganusa.com/pricing'));
-      } catch {
-        vscode.env.openExternal(vscode.Uri.parse('https://analytics.dugganusa.com/pricing'));
-      }
-    })
+    vscode.commands.registerCommand('dugganusa.openStixFeed', () => openPage(PRICING_URL)),
+    vscode.workspace.onDidOpenTextDocument((doc) => { autoScan(doc, 'open'); }),
+    vscode.workspace.onDidSaveTextDocument((doc) => { autoScan(doc, 'save'); }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('dugganusa')) { resetState(); notified.clear(); }
+    }),
+    diagnosticCollection
   );
 
-  // Auto-scan on open
-  if (config.get('scanOnOpen', true)) {
-    context.subscriptions.push(
-      vscode.workspace.onDidOpenTextDocument(doc => {
-        if (doc.uri.scheme === 'file') scanDocument(doc);
-      })
-    );
-    // Scan already-open editors
-    if (vscode.window.activeTextEditor) {
-      scanDocument(vscode.window.activeTextEditor.document);
-    }
-  }
-
-  // Auto-scan on save
-  if (config.get('scanOnSave', true)) {
-    context.subscriptions.push(
-      vscode.workspace.onDidSaveTextDocument(doc => scanDocument(doc))
-    );
-  }
-
-  // Cleanup
-  context.subscriptions.push(diagnosticCollection);
+  if (vscode.window.activeTextEditor) autoScan(vscode.window.activeTextEditor.document, 'open');
 }
 
 function deactivate() {
   diagnosticCollection.clear();
-  iocCache.clear();
+  resetState();
+  if (statusBar) { statusBar.dispose(); statusBar = null; }
 }
 
-module.exports = { activate, deactivate };
+module.exports = {
+  activate,
+  deactivate,
+  // Exposed for the hermetic unit tests in test/. Not a public API.
+  _internal: {
+    classifyIndicator, isNonRoutableOrSkipped, extractIOCs, lookupIOC, interpretCorrelate,
+    interpretEnrich, interpretKev, scanDocument, statusText, torLookup, getTier, resetState,
+    state, autoScanEnabled, scanCap,
+  },
+};

@@ -2,3 +2,8 @@
 .gitignore
 node_modules/**
 *.vsix
+test/**
+CLAUDE.md
+AGENTS.md
+CONTRIBUTING.md
+docs/**

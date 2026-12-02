@@ -8,7 +8,7 @@ A VS Code extension (also Cursor, Windsurf and other forks) that flags known-bad
 
 ## Build and test
 
-- No automated tests. Manual test: press F5 to open an Extension Development Host (see `CONTRIBUTING.md`).
+- Unit tests: `npm test` (hermetic, no network). Manual test: press F5 to open an Extension Development Host (see `CONTRIBUTING.md`).
 - Package: `vsce package` (requires `@vscode/vsce`).
 - More detail for agents: `CLAUDE.md`.
 
