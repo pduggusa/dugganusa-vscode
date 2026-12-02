@@ -46,9 +46,25 @@ const SCAN_TLDS = new Set(['com', 'net', 'org', 'io', 'ai', 'dev', 'xyz', 'info'
 const IPV4_TOKEN_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 const LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
-/** Classify one whole token for scanning, or null. Never returns a substring of the token. */
+const MAX_TOKEN_LEN = 4096; // longer tokens are not examined at all (bounded work per token)
+const MAX_SUBPARTS = 64;
+
+function isEdgeChar(c) { return c === '.' || c === '-' || c === '_'; }
+
+/** Trim leading/trailing '.', '-', '_' with an index loop (no regex). Returns [start, end). */
+function trimEdges(tok, from = 0, to = tok.length) {
+  let a = from;
+  let b = to;
+  while (a < b && isEdgeChar(tok[a])) a++;
+  while (b > a && isEdgeChar(tok[b - 1])) b--;
+  return [a, b];
+}
+
+/** Classify one trimmed WHOLE token, or null. Never returns a substring of it. */
 function classifyToken(tok) {
-  const t = tok.replace(/^[.\-_]+|[.\-_]+$/g, '');
+  if (typeof tok !== 'string' || tok.length > MAX_TOKEN_LEN) return null; // length FIRST
+  const [a, b] = trimEdges(tok);
+  const t = tok.slice(a, b);
   if (!t || t.length > 300) return null;
   if (IPV4_TOKEN_RE.test(t)) return ipv4Octets(t) ? { value: t, type: 'ipv4' } : null;
   if (t.length === 64 && /^[a-f0-9]{64}$/i.test(t)) return { value: t, type: 'sha256' };
@@ -60,6 +76,37 @@ function classifyToken(tok) {
   if (!SCAN_TLDS.has(tld)) return null;
   if (labels.slice(0, -1).every((l) => /^\d+$/.test(l))) return null; // "1.2.com"-style noise
   return { value: t, type: 'domain' };
+}
+
+/**
+ * Every candidate in one token: the whole token (any type), plus IPv4 addresses and SHA256 hashes
+ * found in its sub-parts (`<sha256>.exe`, `<sha256>-dropper`, `a.b.c.d-e.f.g.h`). Domains come only
+ * from the whole token, so a host is never cut down to a shorter, different host. Returns
+ * [{ value, type, offset }]. Work is bounded: tokens over MAX_TOKEN_LEN are skipped and at most
+ * MAX_SUBPARTS parts are examined per split.
+ */
+function tokenCandidates(tok) {
+  if (tok.length > MAX_TOKEN_LEN) return [];
+  const out = [];
+  const whole = classifyToken(tok);
+  if (whole) out.push({ ...whole, offset: tok.indexOf(whole.value) });
+  // IPv4 parts: split on '-' and '_' only ('.' is inside the address).
+  // SHA256 parts: split on '-', '_' and '.'.
+  for (const [seps, want] of [[['-', '_'], 'ipv4'], [['-', '_', '.'], 'sha256']]) {
+    let start = 0;
+    let parts = 0;
+    for (let i = 0; i <= tok.length && parts < MAX_SUBPARTS; i++) {
+      if (i < tok.length && !seps.includes(tok[i])) continue;
+      parts++;
+      const [a, b] = trimEdges(tok, start, i);
+      start = i + 1;
+      if (b - a !== 64 && (b - a < 7 || b - a > 15)) continue;
+      const piece = tok.slice(a, b);
+      if (want === 'ipv4' && IPV4_TOKEN_RE.test(piece) && ipv4Octets(piece)) out.push({ value: piece, type: 'ipv4', offset: a });
+      if (want === 'sha256' && piece.length === 64 && /^[a-f0-9]{64}$/i.test(piece)) out.push({ value: piece, type: 'sha256', offset: a });
+    }
+  }
+  return out;
 }
 
 // Public DNS resolvers: never flagged (CLAUDE.md), and never worth a lookup.
@@ -150,11 +197,11 @@ function extractIOCs(document) {
   const found = [];
   for (const m of text.matchAll(CVE_RE)) found.push({ value: m[0], type: 'cve', index: m.index });
   for (const m of text.matchAll(TOKEN_RE)) {
-    const c = classifyToken(m[0]);
-    if (!c) continue;
-    if (c.type === 'ipv4' && isNonRoutableOrSkipped(c.value)) continue;
-    if (c.type === 'domain' && isSkippedDomain(c.value)) continue;
-    found.push({ value: c.value, type: c.type, index: m.index + m[0].indexOf(c.value) });
+    for (const c of tokenCandidates(m[0])) {
+      if (c.type === 'ipv4' && isNonRoutableOrSkipped(c.value)) continue;
+      if (c.type === 'domain' && isSkippedDomain(c.value)) continue;
+      found.push({ value: c.value, type: c.type, index: m.index + c.offset });
+    }
   }
   found.sort((a, b) => a.index - b.index);
   const seen = new Set();
@@ -888,24 +935,20 @@ async function torLookup(ip, cfg) {
   return { status: 'relay', detail: info };
 }
 
-// Documents opened by a workspace scan must not also trigger an automatic scan with its own budget.
-let workspaceScanDepth = 0;
+// Documents opened BY a workspace scan must not also trigger an automatic on-open scan with its own
+// budget: the workspace scan checks them itself. Only those URIs, only the 'open' trigger; any other
+// file, and any save, is auto-scanned as usual.
 const suppressedUris = new Map(); // uri string -> expiry (ms)
 const SUPPRESS_MS = 30000;
 
 async function scanWorkspace() {
-  workspaceScanDepth++;
-  try { return await scanWorkspaceInner(); } finally { workspaceScanDepth--; }
-}
-
-async function scanWorkspaceInner() {
   const cfg = readConfig();
   if (!cfg.apiKey) notifyFailure('nokey', true);
   const files = await vscode.workspace.findFiles(
     '**/*.{js,ts,py,json,yml,yaml,conf,cfg,ini,env,md,txt}', '**/node_modules/**', 50
   );
   const budget = { remaining: await scanCap(cfg, { workspace: true }) };
-  const total = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0 };
+  const total = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0, partial: 0 };
   for (const file of files) {
     suppressedUris.set(String(file), Date.now() + SUPPRESS_MS);
     const doc = await vscode.workspace.openTextDocument(file);
@@ -913,10 +956,12 @@ async function scanWorkspaceInner() {
     for (const k of Object.keys(total)) total[k] += t[k] || 0;
   }
   const summary = 'DugganUSA: scanned ' + files.length + ' file(s). ' + total.threats + ' listed indicator(s).';
-  if (total.unverified || total.skipped) {
+  // The info (clean-looking) summary is only for a scan with nothing unverified, skipped or partial.
+  if (total.unverified || total.skipped || total.partial) {
     vscode.window.showWarningMessage(summary + ' ' +
       (total.unverified ? total.unverified + ' could NOT be checked. ' : '') +
       (total.skipped ? total.skipped + ' not checked (lookup cap for this scan). ' : '') +
+      (total.partial ? total.partial + ' file(s) only partly scanned (first 1 MB); the rest is NOT verified. ' : '') +
       'Those are unverified, not clean.');
   } else if (total.threats) {
     vscode.window.showWarningMessage(summary);
@@ -982,11 +1027,10 @@ async function runPrerequisiteChecks(context) {
 
 async function autoScan(doc, trigger) {
   if (!doc || !doc.uri || doc.uri.scheme !== 'file') return;
-  if (workspaceScanDepth > 0) return; // the workspace scan is already checking it, on its own budget
   const until = suppressedUris.get(String(doc.uri));
   if (until !== undefined) {
-    if (until > Date.now()) return;
-    suppressedUris.delete(String(doc.uri));
+    if (until <= Date.now()) suppressedUris.delete(String(doc.uri));
+    else if (trigger === 'open') return; // opened by the workspace scan, which scans it itself
   }
   const cfg = readConfig();
   if (trigger === 'open' && !cfg.scanOnOpen) return;
@@ -1054,7 +1098,7 @@ module.exports = {
   _internal: {
     classifyIndicator, isNonRoutableOrSkipped, extractIOCs, lookupIOC, interpretCorrelate,
     interpretEnrich, interpretKev, scanDocument, statusText, torLookup, getTier, resetState,
-    state, autoScanEnabled, scanCap, readConfig, classifyToken, clean, isAllowedApiUrl, migrateApiKey, httpRequest,
+    state, autoScanEnabled, scanCap, readConfig, classifyToken, tokenCandidates, clean, isAllowedApiUrl, migrateApiKey, httpRequest,
     setSecretApiKey: (v) => { secretApiKey = v; },
   },
 };

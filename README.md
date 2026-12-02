@@ -144,7 +144,7 @@ Open the **Command Palette** (Ctrl+Shift+P / Cmd+Shift+P):
 | `DugganUSA: Scan Current File` | Scan the active file now |
 | `DugganUSA: Scan Entire Workspace` | Scan up to 50 project files |
 | `DugganUSA: Look Up Selected Text` | Right-click or palette lookup (IP, domain, SHA256/SHA1/MD5, CVE) |
-| `DugganUSA: Check Tor Relay` | Is the selected IPv4 address a known Tor relay? Says NOT verified when the relay search cannot prove absence |
+| `DugganUSA: Check Tor Relay` | Is the selected IPv4 address a known Tor relay? Usually reports NOT verified for addresses that are not relays, until our server gets an exact-address filter |
 | `DugganUSA: Set API Key` | Store your key in VS Code secret storage |
 | `DugganUSA: AIPM Audit` | Audit any domain's AI presence — opens inside VS Code |
 | `DugganUSA: Open STIX Feed & Pricing` | Browse STIX feed tiers in-editor |
