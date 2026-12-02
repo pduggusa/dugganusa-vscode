@@ -46,8 +46,7 @@ const SCAN_TLDS = new Set(['com', 'net', 'org', 'io', 'ai', 'dev', 'xyz', 'info'
 const IPV4_TOKEN_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 const LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
-const MAX_TOKEN_LEN = 4096; // longer tokens are not examined at all (bounded work per token)
-const MAX_SUBPARTS = 64;
+const MAX_TOKEN_LEN = 4096; // longer tokens are never a whole indicator; their parts are still scanned
 
 function isEdgeChar(c) { return c === '.' || c === '-' || c === '_'; }
 
@@ -79,31 +78,33 @@ function classifyToken(tok) {
 }
 
 /**
- * Every candidate in one token: the whole token (any type), plus IPv4 addresses and SHA256 hashes
- * found in its sub-parts (`<sha256>.exe`, `<sha256>-dropper`, `a.b.c.d-e.f.g.h`). Domains come only
- * from the whole token, so a host is never cut down to a shorter, different host. Returns
- * [{ value, type, offset }]. Work is bounded: tokens over MAX_TOKEN_LEN are skipped and at most
- * MAX_SUBPARTS parts are examined per split.
+ * Every candidate in one token: the whole token (any type, tokens up to MAX_TOKEN_LEN), plus IPv4
+ * addresses and SHA256 hashes found in its sub-parts (`<sha256>.exe`, `<sha256>-dropper`,
+ * `a.b.c.d-e.f.g.h`), for tokens of ANY length. Domains come only from the whole token, so a host
+ * is never cut down to a shorter, different host. The part scan is one linear pass per separator set
+ * with no count cap, so nothing in a token is silently dropped; total work is bounded by the 1 MB
+ * file cap. Returns [{ value, type, offset }].
  */
 function tokenCandidates(tok) {
-  if (tok.length > MAX_TOKEN_LEN) return [];
   const out = [];
-  const whole = classifyToken(tok);
+  const whole = classifyToken(tok); // null for tokens over MAX_TOKEN_LEN (never a host that long)
   if (whole) out.push({ ...whole, offset: tok.indexOf(whole.value) });
   // IPv4 parts: split on '-' and '_' only ('.' is inside the address).
   // SHA256 parts: split on '-', '_' and '.'.
-  for (const [seps, want] of [[['-', '_'], 'ipv4'], [['-', '_', '.'], 'sha256']]) {
+  for (const [isSep, want] of [[(c) => c === '-' || c === '_', 'ipv4'], [isEdgeChar, 'sha256']]) {
     let start = 0;
-    let parts = 0;
-    for (let i = 0; i <= tok.length && parts < MAX_SUBPARTS; i++) {
-      if (i < tok.length && !seps.includes(tok[i])) continue;
-      parts++;
+    for (let i = 0; i <= tok.length; i++) {
+      if (i < tok.length && !isSep(tok[i])) continue;
       const [a, b] = trimEdges(tok, start, i);
       start = i + 1;
-      if (b - a !== 64 && (b - a < 7 || b - a > 15)) continue;
-      const piece = tok.slice(a, b);
-      if (want === 'ipv4' && IPV4_TOKEN_RE.test(piece) && ipv4Octets(piece)) out.push({ value: piece, type: 'ipv4', offset: a });
-      if (want === 'sha256' && piece.length === 64 && /^[a-f0-9]{64}$/i.test(piece)) out.push({ value: piece, type: 'sha256', offset: a });
+      const len = b - a;
+      if (want === 'ipv4' && len >= 7 && len <= 15) {
+        const piece = tok.slice(a, b);
+        if (IPV4_TOKEN_RE.test(piece) && ipv4Octets(piece)) out.push({ value: piece, type: 'ipv4', offset: a });
+      } else if (want === 'sha256' && len === 64) {
+        const piece = tok.slice(a, b);
+        if (/^[a-f0-9]{64}$/i.test(piece)) out.push({ value: piece, type: 'sha256', offset: a });
+      }
     }
   }
   return out;
