@@ -3,7 +3,9 @@ const Module = require('module');
 const https = require('https');
 const { EventEmitter } = require('events');
 
-const config = {};
+const config = {}; // user (global) settings
+const workspaceConfig = {}; // workspace settings, e.g. a cloned repo's .vscode/settings.json
+const DEFAULTS = { apiKey: '', apiUrl: 'https://analytics.dugganusa.com/api/v1', autoScan: 'auto', maxLookupsPerScan: 0, scanOnSave: true, scanOnOpen: true };
 const messages = [];
 const diagnostics = new Map();
 
@@ -35,7 +37,12 @@ const vscodeStub = {
     activeTextEditor: null,
   },
   workspace: {
-    getConfiguration: () => ({ get: (k, d) => (k in config ? config[k] : d), update: () => Promise.resolve() }),
+    // Mirrors VS Code: get() returns the merged value (workspace overrides user); inspect() separates them.
+    getConfiguration: () => ({
+      get: (k, d) => (k in workspaceConfig ? workspaceConfig[k] : k in config ? config[k] : d),
+      inspect: (k) => ({ key: 'dugganusa.' + k, defaultValue: DEFAULTS[k], globalValue: config[k], workspaceValue: workspaceConfig[k] }),
+      update: (k, v) => { if (v === undefined) delete config[k]; else config[k] = v; return Promise.resolve(); },
+    }),
   },
   env: { openExternal: () => Promise.resolve(true), clipboard: { writeText: () => Promise.resolve() } },
   commands: { executeCommand: () => Promise.resolve() },
@@ -83,6 +90,8 @@ const ext = require('../extension.js');
 
 function reset({ apiKey = 'dugusa_testkey', extra = {} } = {}) {
   for (const k of Object.keys(config)) delete config[k];
+  for (const k of Object.keys(workspaceConfig)) delete workspaceConfig[k];
+  ext._internal.setSecretApiKey(null);
   config.apiKey = apiKey;
   Object.assign(config, extra);
   messages.length = 0;
@@ -106,4 +115,4 @@ function doc(text) {
   };
 }
 
-module.exports = { ext, I: ext._internal, reset, setRoutes, calls, messages, diagnostics, config, verify, mcpText, rest, doc };
+module.exports = { ext, I: ext._internal, reset, setRoutes, calls, messages, diagnostics, config, workspaceConfig, verify, mcpText, rest, doc };

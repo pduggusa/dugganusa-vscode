@@ -103,7 +103,7 @@ For more on installing extensions, see the [VS Code Extension Marketplace docs](
 
 Visit **[analytics.dugganusa.com/stix/register](https://analytics.dugganusa.com/stix/register)**. No credit card. No login. Takes 30 seconds.
 
-The DugganUSA API is **API-key-enforced**. An unregistered key gets `401`; a key past its daily limit gets `429`. The extension shows both as NOT verified, never clean, and tells you what to do (register, or see [pricing](https://analytics.dugganusa.com/pricing)). The free tier is a **free registered key**, not anonymous access, and it has a **daily allowance**; it does not cover unlimited query volume.
+The DugganUSA API is **API-key-enforced**. An unregistered key gets `401`; a key past its daily limit gets `429`. The extension shows both as NOT verified, never clean, and tells you what to do (register, or see [pricing](https://analytics.dugganusa.com/pricing)). The free tier is a **free registered key** (run **DugganUSA: Set API Key**), not anonymous access, and it has a **daily allowance**; it does not cover unlimited query volume.
 
 How the extension spends it:
 
@@ -113,25 +113,19 @@ How the extension spends it:
 
 ### 3. Configure
 
-Open VS Code Settings (Ctrl+, / Cmd+,) and search for "DugganUSA":
+**Set your key:** open the Command Palette (Ctrl+Shift+P / Cmd+Shift+P) and run **DugganUSA: Set API Key**. The key is kept in VS Code's secret storage, not in `settings.json`. A key already in your settings from an earlier version is moved there once and removed from settings.
+
+Other settings (VS Code Settings, search for "DugganUSA"):
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `dugganusa.apiKey` | Your API key (`dugusa_...` format) | *(empty)* |
 | `dugganusa.autoScan` | `auto`: scan on open/save only with a Pro or Enterprise key. `on`: with any key. `off`: never | `auto` |
 | `dugganusa.scanOnSave` | Scan when saved (when `autoScan` allows) | `true` |
 | `dugganusa.scanOnOpen` | Scan when opened (when `autoScan` allows) | `true` |
-| `dugganusa.maxLookupsPerScan` | Lookups one scan may spend; `0` = automatic (20 Pro, 5 free) | `0` |
-| `dugganusa.apiUrl` | API base URL (change only for on-prem) | `https://analytics.dugganusa.com/api/v1` |
+| `dugganusa.maxLookupsPerScan` | Lookups one scan may spend, at most 25; `0` = automatic (20 Pro, 5 free) | `0` |
+| `dugganusa.apiUrl` | API base URL. Only `https://analytics.dugganusa.com` is accepted; anything else is refused and nothing is sent | `https://analytics.dugganusa.com/api/v1` |
 
-Or edit `settings.json`:
-
-```json
-{
-  "dugganusa.apiKey": "dugusa_YOUR_KEY_HERE",
-  "dugganusa.autoScan": "auto"
-}
-```
+`autoScan`, `maxLookupsPerScan`, `apiUrl` and the key are **user settings only**. A repository's `.vscode/settings.json` cannot change them, so a cloned repo cannot redirect your key or spend your allowance.
 
 See [VS Code User and Workspace Settings](https://code.visualstudio.com/docs/getstarted/settings).
 

@@ -9,6 +9,12 @@ const DEFAULT_API_URL = 'https://analytics.dugganusa.com/api/v1';
 const REGISTER_URL = 'https://analytics.dugganusa.com/stix/register';
 const PRICING_URL = 'https://analytics.dugganusa.com/pricing';
 
+// The ONLY host this extension talks to. A settings value (even a user-level one) pointing anywhere
+// else is refused outright: no request is made, so neither the key nor indicator values leave.
+const ALLOWED_API_HOSTS = new Set(['analytics.dugganusa.com']);
+const MAX_LOOKUPS_PER_SCAN_LIMIT = 25; // hard upper bound on dugganusa.maxLookupsPerScan
+const SECRET_KEY_NAME = 'dugganusa.apiKey';
+
 // Tiers whose key may call REST /search/correlate (requireTier('professional') on the server).
 const PRO_TIERS = new Set(['pro', 'professional', 'enterprise', 'custom', 'internal']);
 
@@ -281,6 +287,14 @@ function interpretKev(json, cve) {
 // HTTP
 // ---------------------------------------------------------------------------
 
+/** True only for https URLs on an allowlisted host (exact match, default port, no credentials). */
+function isAllowedApiUrl(url) {
+  let u;
+  try { u = new URL(String(url)); } catch { return false; }
+  return u.protocol === 'https:' && ALLOWED_API_HOSTS.has(u.hostname.toLowerCase()) &&
+    (u.port === '' || u.port === '443') && !u.username && !u.password;
+}
+
 /**
  * One request. Resolves { ok:true, status, headers, body } for any HTTP response, or
  * { ok:false, error, timeout } on network failure/timeout. Settles exactly once.
@@ -289,6 +303,9 @@ function httpRequest(method, url, { headers = {}, body = null, timeoutMs = LOOKU
   return new Promise((resolve) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+    // Refuse every request (keyed or not) to a URL off the allowlist: a hostile apiUrl must not
+    // receive the API key or the indicators found in the user's files.
+    if (!isAllowedApiUrl(url)) return done({ ok: false, error: 'API URL is not https://analytics.dugganusa.com', refused: true });
     let req;
     try {
       const h = { ...headers, 'User-Agent': 'dugganusa-vscode' };
@@ -410,7 +427,7 @@ async function lookupRestCorrelate(value, apiKey, apiUrl) {
   const url = new URL(apiUrl + '/search/correlate');
   url.searchParams.set('q', value);
   const r = await httpRequest('GET', url.toString(), { headers: { Authorization: 'Bearer ' + apiKey } });
-  if (!r.ok) return unknown(r.timeout ? 'timeout' : 'network', r.error);
+  if (!r.ok) return unknown(r.refused ? 'apiurl' : r.timeout ? 'timeout' : 'network', r.error);
   if (r.status < 200 || r.status >= 300) return restFailure(r);
   const j = parseJson(r.body);
   if (!j.ok) return unknown('parse', 'invalid JSON response');
@@ -425,7 +442,7 @@ async function lookupMcp(tool, value, apiKey, apiUrl) {
     params: { name: tool, arguments: { indicator: value } },
   });
   const r = await httpRequest('POST', apiUrl + '/mcp', { headers: { Authorization: 'Bearer ' + apiKey }, body });
-  if (!r.ok) return unknown(r.timeout ? 'timeout' : 'network', r.error);
+  if (!r.ok) return unknown(r.refused ? 'apiurl' : r.timeout ? 'timeout' : 'network', r.error);
   if (r.status === 401) return unknown('auth', 'API key not recognized (HTTP 401)');
   if (r.status === 429) { noteLimit('minute'); return unknown('limit', 'rate limited (HTTP 429)'); }
   if (r.status < 200 || r.status >= 300) return unknown('http', 'HTTP ' + r.status);
@@ -458,7 +475,7 @@ async function lookupKev(cve, apiUrl) {
   url.searchParams.set('limit', '20');
   // Public, anonymous route: no key is sent and no allowance is used.
   const r = await httpRequest('GET', url.toString());
-  if (!r.ok) return unknown(r.timeout ? 'timeout' : 'network', r.error);
+  if (!r.ok) return unknown(r.refused ? 'apiurl' : r.timeout ? 'timeout' : 'network', r.error);
   if (r.status < 200 || r.status >= 300) return restFailure(r);
   const j = parseJson(r.body);
   if (!j.ok) return unknown('parse', 'invalid JSON response');
@@ -491,6 +508,7 @@ async function lookupIOC(value, opts = {}) {
   const apiUrl = (opts.apiUrl || DEFAULT_API_URL).replace(/\/+$/, '');
   const type = opts.type || classifyIndicator(value);
   if (!type) return unknown('unsupported', 'not an IP, domain, hash or CVE');
+  if (!isAllowedApiUrl(apiUrl + '/')) return unknown('apiurl', 'API URL is not https://analytics.dugganusa.com');
   const v = normalizeValue(value, type);
   const key = cacheKey(v, type);
   const cached = cachedResult(v, type);
@@ -541,11 +559,18 @@ function notifyFailure(reason, interactive) {
     notified.add(reason);
     const msg = reason === 'nokey'
       ? 'DugganUSA: no API key is set, so indicators cannot be checked. A free key takes 30 seconds.'
-      : 'DugganUSA: the API key was not recognized (HTTP 401). Check it in Settings, or register a free key.';
-    vscode.window.showWarningMessage(msg, 'Get Free API Key', 'Open Settings').then((a) => {
+      : 'DugganUSA: the API key was not recognized (HTTP 401). Set it again, or register a free key.';
+    vscode.window.showWarningMessage(msg, 'Get Free API Key', 'Set API Key').then((a) => {
       if (a === 'Get Free API Key') vscode.env.openExternal(vscode.Uri.parse(REGISTER_URL));
-      else if (a === 'Open Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'dugganusa');
+      else if (a === 'Set API Key') vscode.commands.executeCommand('dugganusa.setApiKey');
     });
+  } else if (reason === 'apiurl') {
+    notified.add(reason);
+    vscode.window.showWarningMessage(
+      'DugganUSA: the dugganusa.apiUrl setting points somewhere other than https://analytics.dugganusa.com. ' +
+      'Nothing was sent (not your key, not your indicators). Reset the setting to use the extension.',
+      'Open Settings'
+    ).then((a) => { if (a === 'Open Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'dugganusa.apiUrl'); });
   } else if (reason === 'limit') {
     notified.add(reason);
     vscode.window.showWarningMessage(
@@ -568,23 +593,75 @@ function getStatusBar() {
   return statusBar;
 }
 
+// The API key lives in VS Code SecretStorage (set by "DugganUSA: Set API Key"). This holds the
+// current value in memory; `null` means not loaded yet.
+let secretApiKey = null;
+
+/**
+ * A setting's USER (global) value, else its default. Workspace and folder values are ignored on
+ * purpose: a cloned repo's .vscode/settings.json must not redirect the key (apiUrl) or burn the
+ * user's allowance (autoScan, maxLookupsPerScan). The manifest also scopes these to "machine".
+ */
+function userSetting(config, key, fallback) {
+  const i = typeof config.inspect === 'function' ? config.inspect(key) : null;
+  if (!i) return fallback;
+  if (i.globalValue !== undefined && i.globalValue !== null) return i.globalValue;
+  if (i.defaultValue !== undefined && i.defaultValue !== null) return i.defaultValue;
+  return fallback;
+}
+
 function readConfig() {
   const config = vscode.workspace.getConfiguration('dugganusa');
+  // A legacy plain-text key in user settings is still honored until migrateApiKey moves it.
+  const legacyKey = String(userSetting(config, 'apiKey', '') || '').trim();
+  const autoScan = userSetting(config, 'autoScan', 'auto');
+  const max = Math.floor(Number(userSetting(config, 'maxLookupsPerScan', 0)) || 0);
   return {
-    apiKey: String(config.get('apiKey', '') || '').trim(),
-    apiUrl: String(config.get('apiUrl', DEFAULT_API_URL) || DEFAULT_API_URL).replace(/\/+$/, ''),
-    autoScan: config.get('autoScan', 'auto'),
+    apiKey: (secretApiKey || legacyKey || '').trim(),
+    apiUrl: String(userSetting(config, 'apiUrl', DEFAULT_API_URL) || DEFAULT_API_URL).replace(/\/+$/, ''),
+    autoScan: ['auto', 'on', 'off'].includes(autoScan) ? autoScan : 'auto',
     scanOnSave: config.get('scanOnSave', true) !== false,
     scanOnOpen: config.get('scanOnOpen', true) !== false,
-    maxLookupsPerScan: Number(config.get('maxLookupsPerScan', 0)) || 0,
+    maxLookupsPerScan: Math.min(Math.max(max, 0), MAX_LOOKUPS_PER_SCAN_LIMIT),
   };
+}
+
+/** Load the key from SecretStorage; move a plain-text user-settings key there once and clear it. */
+async function migrateApiKey(context) {
+  const stored = await context.secrets.get(SECRET_KEY_NAME);
+  const config = vscode.workspace.getConfiguration('dugganusa');
+  const i = typeof config.inspect === 'function' ? config.inspect('apiKey') : null;
+  const legacy = String((i && i.globalValue) || '').trim();
+  if (legacy) {
+    if (!stored) await context.secrets.store(SECRET_KEY_NAME, legacy);
+    await config.update('apiKey', undefined, vscode.ConfigurationTarget.Global);
+  }
+  secretApiKey = (stored || legacy || '').trim();
+  return secretApiKey;
+}
+
+async function setApiKeyCommand(context) {
+  const value = await vscode.window.showInputBox({
+    prompt: 'Paste your DugganUSA API key (stored in VS Code secret storage, not in settings). Leave empty to remove it.',
+    password: true,
+    ignoreFocusOut: true,
+    placeHolder: 'dugusa_...',
+  });
+  if (value === undefined) return;
+  const key = value.trim();
+  if (key) await context.secrets.store(SECRET_KEY_NAME, key);
+  else await context.secrets.delete(SECRET_KEY_NAME);
+  secretApiKey = key;
+  resetState();
+  notified.clear();
+  vscode.window.showInformationMessage(key ? 'DugganUSA: API key saved.' : 'DugganUSA: API key removed.');
 }
 
 /** Lookups-per-scan cap. 0 in settings = automatic, by tier. */
 async function scanCap(cfg, { workspace = false } = {}) {
   const tier = await getTier(cfg.apiKey, cfg.apiUrl);
   const pro = isProTier(tier);
-  const per = cfg.maxLookupsPerScan > 0 ? Math.floor(cfg.maxLookupsPerScan) : (pro ? AUTO_CAP_PRO : AUTO_CAP_FREE);
+  const per = cfg.maxLookupsPerScan > 0 ? Math.min(Math.floor(cfg.maxLookupsPerScan), MAX_LOOKUPS_PER_SCAN_LIMIT) : (pro ? AUTO_CAP_PRO : AUTO_CAP_FREE);
   if (!workspace) return per;
   return cfg.maxLookupsPerScan > 0 ? per : per * (pro ? WORKSPACE_MULTIPLIER_PRO : WORKSPACE_MULTIPLIER_FREE);
 }
@@ -744,7 +821,7 @@ async function torLookup(ip, cfg) {
   url.searchParams.set('q', ip);
   url.searchParams.set('limit', '50');
   const r = await httpRequest('GET', url.toString(), { headers: { Authorization: 'Bearer ' + cfg.apiKey } });
-  if (!r.ok) return { status: 'unknown', error: r.error, reason: r.timeout ? 'timeout' : 'network' };
+  if (!r.ok) return { status: 'unknown', error: r.error, reason: r.refused ? 'apiurl' : r.timeout ? 'timeout' : 'network' };
   if (r.status < 200 || r.status >= 300) {
     const f = restFailure(r);
     return { status: 'unknown', error: f.error, reason: f.reason };
@@ -799,7 +876,9 @@ async function scanWorkspace() {
 // ---------------------------------------------------------------------------
 
 async function runPrerequisiteChecks(context) {
+  try { await migrateApiKey(context); } catch { /* secret storage unavailable: legacy setting still read */ }
   const cfg = readConfig();
+  if (!isAllowedApiUrl(cfg.apiUrl + '/')) { notifyFailure('apiurl', true); return; }
 
   if (cfg.apiKey && !cfg.apiKey.startsWith('dugusa_')) {
     vscode.window.showWarningMessage(
@@ -821,10 +900,10 @@ async function runPrerequisiteChecks(context) {
       'DugganUSA Threat Intel Scanner installed. It checks IPs, domains, hashes and CVEs in your code against the DugganUSA Feed. ' +
       (cfg.apiKey ? 'API key configured.' : 'Lookups need an API key; a free key takes 30 seconds.'),
       cfg.apiKey ? 'Got it' : 'Get Free API Key',
-      'Open Settings'
+      'Set API Key'
     );
     if (action === 'Get Free API Key') vscode.env.openExternal(vscode.Uri.parse(REGISTER_URL));
-    else if (action === 'Open Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'dugganusa');
+    else if (action === 'Set API Key') vscode.commands.executeCommand('dugganusa.setApiKey');
     context.globalState.update('dugganusa.welcomed', true);
   }
 
@@ -872,6 +951,7 @@ function activate(context) {
       return scanDocument(editor.document);
     }),
     vscode.commands.registerCommand('dugganusa.scanWorkspace', scanWorkspace),
+    vscode.commands.registerCommand('dugganusa.setApiKey', () => setApiKeyCommand(context)),
     vscode.commands.registerCommand('dugganusa.lookupSelection', lookupSelection),
     vscode.commands.registerCommand('dugganusa.checkTorRelay', checkTorRelay),
     vscode.commands.registerCommand('dugganusa.aipmAudit', async () => {
@@ -887,6 +967,11 @@ function activate(context) {
     vscode.commands.registerCommand('dugganusa.openStixFeed', () => openPage(PRICING_URL)),
     vscode.workspace.onDidOpenTextDocument((doc) => { autoScan(doc, 'open'); }),
     vscode.workspace.onDidSaveTextDocument((doc) => { autoScan(doc, 'save'); }),
+    context.secrets.onDidChange((e) => {
+      if (e.key === SECRET_KEY_NAME) {
+        Promise.resolve(context.secrets.get(SECRET_KEY_NAME)).then((v) => { secretApiKey = (v || '').trim(); resetState(); notified.clear(); });
+      }
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('dugganusa')) { resetState(); notified.clear(); }
     }),
@@ -909,6 +994,7 @@ module.exports = {
   _internal: {
     classifyIndicator, isNonRoutableOrSkipped, extractIOCs, lookupIOC, interpretCorrelate,
     interpretEnrich, interpretKev, scanDocument, statusText, torLookup, getTier, resetState,
-    state, autoScanEnabled, scanCap,
+    state, autoScanEnabled, scanCap, readConfig, isAllowedApiUrl, migrateApiKey, httpRequest,
+    setSecretApiKey: (v) => { secretApiKey = v; },
   },
 };

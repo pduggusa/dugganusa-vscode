@@ -12,6 +12,13 @@
 - The first-run welcome never showed: it referenced `context` outside `activate` and threw.
 - Hover and lookup links no longer open a keyed API URL (which answered `401` in the browser). Details are in the diagnostic hover; the lookup offers "Copy Details".
 
+### Security
+- **A cloned repository could redirect your API key.** A workspace `.vscode/settings.json` could set `dugganusa.apiUrl` to another host, and every lookup sent `Authorization: Bearer <key>` there. Now:
+  - `apiUrl`, `apiKey`, `autoScan` and `maxLookupsPerScan` are `machine`-scoped, read from user settings only (workspace values ignored), and listed as restricted configurations for untrusted workspaces.
+  - The extension talks only to `https://analytics.dugganusa.com` (exact host, https, default port). Any other `apiUrl` is refused before any request is made, so neither the key nor your indicators leave, and you get a warning.
+- **A cloned repository could spend your daily allowance** by setting `autoScan` or a huge `maxLookupsPerScan`. Workspace values are now ignored and `maxLookupsPerScan` is clamped to 25.
+- **The API key moved to VS Code secret storage.** New command **DugganUSA: Set API Key**. A key in `dugganusa.apiKey` (user settings) is migrated once and the setting is cleared.
+
 ### Changed
 - **Automatic scanning is off by default for free keys** (new `dugganusa.autoScan`: `auto` | `on` | `off`, default `auto` = automatic only with a Pro or Enterprise key). Right-click lookup and "Scan Current File" always work. Each scan spends at most `dugganusa.maxLookupsPerScan` lookups (automatic: 20 Pro, 5 free; a workspace scan 200 / 10 in total); indicators over the cap are reported as *not checked*, never clean.
 - Clear messages: `401` / no key -> "Get Free API Key"; `429` or the daily limit -> "See Pricing" (https://analytics.dugganusa.com/pricing). After a daily limit, scans stop calling the API until 00:00 UTC.

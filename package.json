@@ -38,7 +38,9 @@
         "dugganusa.apiKey": {
           "type": "string",
           "default": "",
-          "description": "Your DugganUSA API key (one key works across the feed, API, MCP servers and this extension). Get one free at https://analytics.dugganusa.com/stix/register"
+          "scope": "machine",
+          "markdownDeprecationMessage": "Use the **DugganUSA: Set API Key** command. The key is kept in VS Code secret storage; a key found here is moved there once and removed from settings.",
+          "description": "Deprecated: use the \"DugganUSA: Set API Key\" command (secret storage). A key here is migrated once and cleared. Get one free at https://analytics.dugganusa.com/stix/register"
         },
         "dugganusa.autoScan": {
           "type": "string",
@@ -53,7 +55,8 @@
             "Scan automatically with any key (each scan is still capped by maxLookupsPerScan).",
             "Never scan automatically; use the commands and right-click lookup."
           ],
-          "description": "When to scan files automatically on open and save."
+          "description": "When to scan files automatically on open and save. User settings only; workspace settings are ignored.",
+          "scope": "machine"
         },
         "dugganusa.scanOnSave": {
           "type": "boolean",
@@ -69,16 +72,23 @@
           "type": "number",
           "default": 0,
           "minimum": 0,
-          "description": "Most lookups one scan may spend from your daily allowance. 0 = automatic: 20 per file with a Pro or Enterprise key, 5 with a free key (a workspace scan gets 10x / 2x that in total). CVE lookups and cached answers do not count. Indicators over the cap are reported as not checked, never as clean."
+          "description": "Most lookups (at most 25) one scan may spend from your daily allowance. 0 = automatic: 20 per file with a Pro or Enterprise key, 5 with a free key (a workspace scan gets 10x / 2x that in total). CVE lookups and cached answers do not count. Indicators over the cap are reported as not checked, never as clean.",
+          "scope": "machine",
+          "maximum": 25
         },
         "dugganusa.apiUrl": {
           "type": "string",
           "default": "https://analytics.dugganusa.com/api/v1",
-          "description": "DugganUSA API base URL"
+          "description": "DugganUSA API base URL. Only https://analytics.dugganusa.com is accepted; any other value is refused and nothing is sent. User settings only.",
+          "scope": "machine"
         }
       }
     },
     "commands": [
+      {
+        "command": "dugganusa.setApiKey",
+        "title": "DugganUSA: Set API Key"
+      },
       {
         "command": "dugganusa.scanFile",
         "title": "DugganUSA: Scan Current File for Threat Indicators"
@@ -93,7 +103,7 @@
       },
       {
         "command": "dugganusa.aipmAudit",
-        "title": "DugganUSA: AIPM Audit — How Does AI See This Domain?"
+        "title": "DugganUSA: AIPM Audit \u2014 How Does AI See This Domain?"
       },
       {
         "command": "dugganusa.openStixFeed",
@@ -115,6 +125,18 @@
     }
   },
   "scripts": {
-    "test": "node --test test/lookup.test.js"
+    "test": "node --test test/lookup.test.js test/security.test.js"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "API URL, API key, auto-scan and lookup-cap settings are read from user settings only.",
+      "restrictedConfigurations": [
+        "dugganusa.apiUrl",
+        "dugganusa.apiKey",
+        "dugganusa.autoScan",
+        "dugganusa.maxLookupsPerScan"
+      ]
+    }
   }
 }
