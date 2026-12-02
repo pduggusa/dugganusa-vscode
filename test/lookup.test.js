@@ -308,8 +308,10 @@ test('Tor: missing hits array is unknown, never "not a relay"; fuzzy hits are no
   const cfg = { apiKey: 'k', apiUrl: API };
   reset(); setRoutes(() => ({ status: 200, body: { success: true, data: {} } }));
   assert.strictEqual((await I.torLookup('1.1.1.1', cfg)).status, 'unknown');
+  reset(); setRoutes(() => ({ status: 200, body: { success: true, data: { totalHits: 1, hits: [{ address: '89.247.27.1' }] } } }));
+  assert.strictEqual((await I.torLookup('1.1.1.1', cfg)).status, 'not-relay', 'whole result in one page, no exact match');
   reset(); setRoutes(() => ({ status: 200, body: { success: true, data: { hits: [{ address: '89.247.27.1' }] } } }));
-  assert.strictEqual((await I.torLookup('1.1.1.1', cfg)).status, 'not-relay');
+  assert.strictEqual((await I.torLookup('1.1.1.1', cfg)).status, 'unknown', 'no totalHits: absence not proven');
   reset(); setRoutes(() => ({ status: 200, body: { success: true, data: { hits: [{ address: '1.1.1.1', nickname: 'x' }] } } }));
   assert.strictEqual((await I.torLookup('1.1.1.1', cfg)).status, 'relay');
   reset(); setRoutes(() => ({ status: 429, body: { error: 'Daily rate limit exceeded' } }));
@@ -325,4 +327,28 @@ test('classifyIndicator', () => {
   assert.strictEqual(I.classifyIndicator('d41d8cd98f00b204e9800998ecf8427e'), 'md5');
   assert.strictEqual(I.classifyIndicator('hello world'), null);
   void messages;
+});
+
+test('review R1/R2: tokens are classified whole; real hosts and IPs are still found', () => {
+  const vals = I.extractIOCs(doc('a https://evil.example.ru/x b login.microsoftonline.com.evil-c2.top c 203.0.114.50:443 d evil.co.uk e CVE-2024-3400 f ' + 'b'.repeat(64)))
+    .map((x) => x.type + ':' + x.value);
+  assert.deepStrictEqual(vals, ['domain:evil.example.ru', 'ipv4:203.0.114.50', 'cve:CVE-2024-3400', 'sha256:' + 'b'.repeat(64)]);
+  assert.strictEqual(I.classifyToken('login.microsoftonline.com.evil-c2.top'), null);
+  assert.strictEqual(I.classifyToken('1.2.3.4.5'), null);
+});
+
+test('review R1: a 1 MB+ file is scanned partially and never reads clean', async () => {
+  reset(); setRoutes((m, u) => (u.includes('/verify') ? verify('free') : mcpText(NOT_HELD)));
+  const t = await I.scanDocument(doc('203.0.114.51 ' + 'x '.repeat(600 * 1024)));
+  assert.strictEqual(t.checked, 1);
+  assert.strictEqual(t.partial, 1);
+  assert.doesNotMatch(I.statusText(t), /no listed indicators/);
+});
+
+test('review: zero indicators reads "no indicators to check", not "no listed indicators"', () => {
+  assert.match(I.statusText({ threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0 }), /no indicators to check/);
+});
+
+test('review R5: clean() removes link syntax', () => {
+  assert.doesNotMatch(I.clean('[x](command:foo) `y` <a>'), /[\[\]()`<>]/);
 });

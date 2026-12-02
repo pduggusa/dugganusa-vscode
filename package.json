@@ -125,7 +125,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/lookup.test.js test/security.test.js"
+    "test": "node --test test/lookup.test.js test/security.test.js test/review-findings.test.js"
   },
   "capabilities": {
     "untrustedWorkspaces": {

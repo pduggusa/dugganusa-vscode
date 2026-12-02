@@ -125,7 +125,7 @@ Other settings (VS Code Settings, search for "DugganUSA"):
 | `dugganusa.maxLookupsPerScan` | Lookups one scan may spend, at most 25; `0` = automatic (20 Pro, 5 free) | `0` |
 | `dugganusa.apiUrl` | API base URL. Only `https://analytics.dugganusa.com` is accepted; anything else is refused and nothing is sent | `https://analytics.dugganusa.com/api/v1` |
 
-`autoScan`, `maxLookupsPerScan`, `apiUrl` and the key are **user settings only**. A repository's `.vscode/settings.json` cannot change them, so a cloned repo cannot redirect your key or spend your allowance.
+`autoScan`, `maxLookupsPerScan`, `apiUrl` and the key are **user settings only**. A repository's `.vscode/settings.json` cannot change them, so a cloned repo cannot redirect your key or spend your allowance. One exception to know about: a repository's `.devcontainer/devcontainer.json` can set machine-scoped settings inside a dev container it builds. Even then the extension talks only to `https://analytics.dugganusa.com`, and every scan stays under the per-scan cap (at most 25 lookups).
 
 See [VS Code User and Workspace Settings](https://code.visualstudio.com/docs/getstarted/settings).
 
@@ -144,7 +144,8 @@ Open the **Command Palette** (Ctrl+Shift+P / Cmd+Shift+P):
 | `DugganUSA: Scan Current File` | Scan the active file now |
 | `DugganUSA: Scan Entire Workspace` | Scan up to 50 project files |
 | `DugganUSA: Look Up Selected Text` | Right-click or palette lookup (IP, domain, SHA256/SHA1/MD5, CVE) |
-| `DugganUSA: Check Tor Relay` | Is the selected IPv4 address a known Tor relay? |
+| `DugganUSA: Check Tor Relay` | Is the selected IPv4 address a known Tor relay? Says NOT verified when the relay search cannot prove absence |
+| `DugganUSA: Set API Key` | Store your key in VS Code secret storage |
 | `DugganUSA: AIPM Audit` | Audit any domain's AI presence — opens inside VS Code |
 | `DugganUSA: Open STIX Feed & Pricing` | Browse STIX feed tiers in-editor |
 

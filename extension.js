@@ -31,14 +31,36 @@ const AUTO_CAP_FREE = 5;
 const WORKSPACE_MULTIPLIER_PRO = 10;
 const WORKSPACE_MULTIPLIER_FREE = 2;
 
-// IOC regex patterns used for scanning a file.
-const PATTERNS = {
-  ipv4: /\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b/g,
-  domain: /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|ai|dev|xyz|info|biz|co|me|app|cloud|online|site|tech|ru|cn|ir|kp)\b/gi,
-  sha256: /\b[a-fA-F0-9]{64}\b/g,
-  cve: /\bCVE-\d{4}-\d{4,7}\b/gi,
-  onion: /\b[a-z2-7]{56}\.onion\b/g,
-};
+// Scanning: the text is split into host-like tokens (linear, no backtracking) and each WHOLE token
+// is classified. A regex run over the raw text was quadratic on dotted runs ("1.1.1.1..." froze the
+// extension host) and truncated hosts ("login.microsoftonline.com.evil-c2.top" became
+// "login.microsoftonline.com"). A token is either checked whole or not at all.
+const TOKEN_RE = /[A-Za-z0-9._-]+/g;
+const CVE_RE = /CVE-\d{4}-\d{4,7}(?![0-9])/gi; // literal prefix: linear
+const MAX_SCAN_CHARS = 1024 * 1024; // only the first 1 MB of a file is scanned; the rest is reported
+const MAX_HOST_LEN = 253;
+// TLDs scanned automatically. Code-file extensions that are also TLDs (md, py, sh, rs, pl, ...) are
+// left out on purpose. Right-click lookup accepts any TLD.
+const SCAN_TLDS = new Set(['com', 'net', 'org', 'io', 'ai', 'dev', 'xyz', 'info', 'biz', 'co', 'me', 'app', 'cloud',
+  'online', 'site', 'tech', 'ru', 'cn', 'ir', 'kp']);
+const IPV4_TOKEN_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
+const LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+
+/** Classify one whole token for scanning, or null. Never returns a substring of the token. */
+function classifyToken(tok) {
+  const t = tok.replace(/^[.\-_]+|[.\-_]+$/g, '');
+  if (!t || t.length > 300) return null;
+  if (IPV4_TOKEN_RE.test(t)) return ipv4Octets(t) ? { value: t, type: 'ipv4' } : null;
+  if (t.length === 64 && /^[a-f0-9]{64}$/i.test(t)) return { value: t, type: 'sha256' };
+  if (t.length > MAX_HOST_LEN || t.indexOf('.') < 0) return null;
+  const labels = t.toLowerCase().split('.');
+  if (labels.length < 2 || labels.some((l) => !LABEL_RE.test(l))) return null;
+  const tld = labels[labels.length - 1];
+  if (tld === 'onion') return (labels.length === 2 && /^[a-z2-7]{56}$/.test(labels[0])) ? { value: t, type: 'onion' } : null;
+  if (!SCAN_TLDS.has(tld)) return null;
+  if (labels.slice(0, -1).every((l) => /^\d+$/.test(l))) return null; // "1.2.com"-style noise
+  return { value: t, type: 'domain' };
+}
 
 // Public DNS resolvers: never flagged (CLAUDE.md), and never worth a lookup.
 const SKIP_IPS = new Set([
@@ -116,39 +138,38 @@ function normalizeValue(value, type) {
   return v.toLowerCase();
 }
 
-function findAllMatches(text, pattern) {
-  const results = [];
-  for (const m of text.matchAll(pattern)) results.push({ value: m[0], index: m.index });
-  return results;
-}
-
 /**
  * Extract IOC candidates from a document. Returns [{ value, type, range }], deduplicated by
- * normalized value (first occurrence's range kept).
+ * normalized value (first occurrence's range kept). Only the first MAX_SCAN_CHARS characters are
+ * scanned; `extractIOCs.lastTruncated` says whether the last call was cut short.
  */
 function extractIOCs(document) {
-  const text = document.getText();
-  const iocs = [];
-  for (const [type, regex] of Object.entries(PATTERNS)) {
-    for (const match of findAllMatches(text, regex)) {
-      const value = match.value;
-      if (type === 'ipv4' && isNonRoutableOrSkipped(value)) continue;
-      if (type === 'domain' && isSkippedDomain(value)) continue;
-      const range = new vscode.Range(
-        document.positionAt(match.index),
-        document.positionAt(match.index + value.length)
-      );
-      iocs.push({ value, type, range });
-    }
+  const full = document.getText();
+  const truncated = full.length > MAX_SCAN_CHARS;
+  const text = truncated ? full.slice(0, MAX_SCAN_CHARS) : full;
+  const found = [];
+  for (const m of text.matchAll(CVE_RE)) found.push({ value: m[0], type: 'cve', index: m.index });
+  for (const m of text.matchAll(TOKEN_RE)) {
+    const c = classifyToken(m[0]);
+    if (!c) continue;
+    if (c.type === 'ipv4' && isNonRoutableOrSkipped(c.value)) continue;
+    if (c.type === 'domain' && isSkippedDomain(c.value)) continue;
+    found.push({ value: c.value, type: c.type, index: m.index + m[0].indexOf(c.value) });
   }
+  found.sort((a, b) => a.index - b.index);
   const seen = new Set();
-  return iocs.filter((ioc) => {
-    const key = normalizeValue(ioc.value, ioc.type);
-    if (seen.has(key)) return false;
+  const out = [];
+  for (const f of found) {
+    const key = f.type + ':' + normalizeValue(f.value, f.type);
+    if (seen.has(key)) continue;
     seen.add(key);
-    return true;
-  });
+    out.push({ value: f.value, type: f.type,
+      range: new vscode.Range(document.positionAt(f.index), document.positionAt(f.index + f.value.length)) });
+  }
+  extractIOCs.lastTruncated = truncated;
+  return out;
 }
+extractIOCs.lastTruncated = false;
 
 // ---------------------------------------------------------------------------
 // Result constructors
@@ -166,7 +187,11 @@ function extractIOCs(document) {
 function clean(s, max = 160) {
   if (s === null || s === undefined) return '';
   // Third-party data: strip control characters, collapse whitespace, cap length.
-  return String(s).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  // Markdown/link syntax is removed too: VS Code notifications render [text](command:...) as a
+  // clickable link, so an API string must never be able to form one.
+  return String(s).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+    .replace(/[\[\]()`<>]/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
 function found(detail, extra = {}) {
@@ -216,9 +241,19 @@ function interpretCorrelate(d) {
     if (d.strength) parts.push('strength: ' + clean(d.strength, 30));
     return found('listed by DugganUSA' + (parts.length ? ' (' + parts.join('; ') + ')' : ''));
   }
-  // Not held. An incomplete answer is UNKNOWN, whatever else it says.
-  if (d.incomplete === true || d.strength === 'unknown' || d.held_basis === 'unknown') {
-    return unknown('incomplete', 'the lookup was incomplete (a lane timed out or hit its cap)');
+  // Not held. Only a strictly consistent answer may go on to read as not-held: `incomplete` absent
+  // or false, `held_in` absent or empty, no unavailable lane, a known strength. Anything else
+  // (incomplete:"true", incomplete:1, held_in:["iocs"] with held:false, ...) is UNKNOWN.
+  const KNOWN_NOT_HELD_STRENGTH = new Set(['none', 'adjacent-only', 'recorded-unpromoted']);
+  const consistent =
+    (d.incomplete === undefined || d.incomplete === false) &&
+    (d.held_in === undefined || (Array.isArray(d.held_in) && d.held_in.length === 0)) &&
+    (d.incomplete_lanes === undefined || (Array.isArray(d.incomplete_lanes) && d.incomplete_lanes.length === 0)) &&
+    !(d.neighbors && typeof d.neighbors === 'object' && d.neighbors.unavailable) &&
+    (d.held_basis === undefined || d.held_basis === null) &&
+    KNOWN_NOT_HELD_STRENGTH.has(d.strength);
+  if (!consistent) {
+    return unknown('incomplete', 'the lookup was incomplete or inconsistent, so a miss cannot be trusted');
   }
   if (d.parent && typeof d.parent === 'object') {
     const p = d.parent;
@@ -257,7 +292,7 @@ function interpretEnrich(r) {
     if (r.attribution) parts.push('attribution: ' + clean(r.attribution, 30));
     return found('listed by DugganUSA' + (parts.length ? ' (' + parts.join('; ') + ')' : ''));
   }
-  if (r.incomplete === true) return unknown('incomplete', 'the lookup was incomplete');
+  if (!(r.incomplete === undefined || r.incomplete === false)) return unknown('incomplete', 'the lookup was incomplete');
   if (r.parent_match && typeof r.parent_match === 'object') {
     return reference('no record of its own; subdomain of a listed host ' + clean(r.parent_match.domain, 120) +
       '. An inference, not a detection');
@@ -682,7 +717,7 @@ async function autoScanEnabled(cfg) {
 async function scanDocument(document, opts = {}) {
   const cfg = readConfig();
   const iocs = extractIOCs(document);
-  const tally = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0 };
+  const tally = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0, partial: extractIOCs.lastTruncated ? 1 : 0 };
   if (!iocs.length) {
     diagnosticCollection.set(document.uri, []);
     return tally;
@@ -745,7 +780,9 @@ function statusText(t) {
   if (t.unverified) tail.push(t.unverified + ' NOT verified');
   if (t.skipped) tail.push(t.skipped + ' not checked (per-scan cap; right-click to look up)');
   if (t.threats > 0) return '$(warning) DugganUSA: ' + t.threats + ' listed indicator(s)' + (tail.length ? ' (' + tail.join(', ') + ')' : '');
-  if (notChecked > 0) return '$(question) DugganUSA: ' + tail.join(', ');
+  if (notChecked > 0) return '$(question) DugganUSA: ' + tail.join(', ') + (t.partial ? ' (only the first 1 MB scanned)' : '');
+  if (t.partial) return '$(question) DugganUSA: only the first 1 MB was scanned; the rest is NOT verified';
+  if (t.checked + t.references === 0) return '$(shield) DugganUSA: no indicators to check';
   return '$(shield) DugganUSA: no listed indicators (' + (t.checked + t.references) + ' checked)';
 }
 
@@ -833,7 +870,13 @@ async function torLookup(ip, cfg) {
   const hits = j.value && j.value.success === true && j.value.data && j.value.data.hits;
   if (!Array.isArray(hits)) return { status: 'unknown', error: 'unexpected response shape', reason: 'parse' };
   const relays = hits.filter((h) => h && (h.address === ip || h.ip === ip));
-  if (!relays.length) return { status: 'not-relay' };
+  if (!relays.length) {
+    // The search is fuzzy and paged, and tor_relays has no exact-address filter. Absence is only
+    // proven when the server says the whole result fit in this page.
+    const total = j.value.data.totalHits;
+    if (Number.isFinite(total) && total >= 0 && total <= hits.length) return { status: 'not-relay' };
+    return { status: 'unknown', error: 'the relay search returned more matches than one page, so absence is not proven', reason: 'incomplete' };
+  }
   const x = relays[0];
   const info = [
     x.nickname ? 'Nickname: ' + clean(x.nickname, 40) : null,
@@ -845,7 +888,17 @@ async function torLookup(ip, cfg) {
   return { status: 'relay', detail: info };
 }
 
+// Documents opened by a workspace scan must not also trigger an automatic scan with its own budget.
+let workspaceScanDepth = 0;
+const suppressedUris = new Map(); // uri string -> expiry (ms)
+const SUPPRESS_MS = 30000;
+
 async function scanWorkspace() {
+  workspaceScanDepth++;
+  try { return await scanWorkspaceInner(); } finally { workspaceScanDepth--; }
+}
+
+async function scanWorkspaceInner() {
   const cfg = readConfig();
   if (!cfg.apiKey) notifyFailure('nokey', true);
   const files = await vscode.workspace.findFiles(
@@ -854,6 +907,7 @@ async function scanWorkspace() {
   const budget = { remaining: await scanCap(cfg, { workspace: true }) };
   const total = { threats: 0, references: 0, unverified: 0, skipped: 0, checked: 0 };
   for (const file of files) {
+    suppressedUris.set(String(file), Date.now() + SUPPRESS_MS);
     const doc = await vscode.workspace.openTextDocument(file);
     const t = await scanDocument(doc, { budget });
     for (const k of Object.keys(total)) total[k] += t[k] || 0;
@@ -928,6 +982,12 @@ async function runPrerequisiteChecks(context) {
 
 async function autoScan(doc, trigger) {
   if (!doc || !doc.uri || doc.uri.scheme !== 'file') return;
+  if (workspaceScanDepth > 0) return; // the workspace scan is already checking it, on its own budget
+  const until = suppressedUris.get(String(doc.uri));
+  if (until !== undefined) {
+    if (until > Date.now()) return;
+    suppressedUris.delete(String(doc.uri));
+  }
   const cfg = readConfig();
   if (trigger === 'open' && !cfg.scanOnOpen) return;
   if (trigger === 'save' && !cfg.scanOnSave) return;
@@ -994,7 +1054,7 @@ module.exports = {
   _internal: {
     classifyIndicator, isNonRoutableOrSkipped, extractIOCs, lookupIOC, interpretCorrelate,
     interpretEnrich, interpretKev, scanDocument, statusText, torLookup, getTier, resetState,
-    state, autoScanEnabled, scanCap, readConfig, isAllowedApiUrl, migrateApiKey, httpRequest,
+    state, autoScanEnabled, scanCap, readConfig, classifyToken, clean, isAllowedApiUrl, migrateApiKey, httpRequest,
     setSecretApiKey: (v) => { secretApiKey = v; },
   },
 };

@@ -17,6 +17,12 @@
   - `apiUrl`, `apiKey`, `autoScan` and `maxLookupsPerScan` are `machine`-scoped, read from user settings only (workspace values ignored), and listed as restricted configurations for untrusted workspaces.
   - The extension talks only to `https://analytics.dugganusa.com` (exact host, https, default port). Any other `apiUrl` is refused before any request is made, so neither the key nor your indicators leave, and you get a warning.
 - **A cloned repository could spend your daily allowance** by setting `autoScan` or a huge `maxLookupsPerScan`. Workspace values are now ignored and `maxLookupsPerScan` is clamped to 25.
+- **Scanning a large dotted run could freeze the editor.** The domain pattern was quadratic on input like `1.1.1.1...` (320K characters blocked the extension host for over a minute). Files are now split into host-like tokens in linear time and each whole token is classified; only the first 1 MB of a file is scanned, and a larger file says so instead of reading clean.
+- **A host could be truncated to a different, shorter domain.** `login.microsoftonline.com.evil-c2.top` was checked as `login.microsoftonline.com`. A token is now checked whole or not at all.
+- API text shown in notifications is stripped of link syntax (`[ ] ( )`, backticks, angle brackets), so a response cannot plant a clickable `command:` link.
+- A correlate answer that is not strictly consistent (`incomplete` not exactly `false`/absent, `held_in` non-empty with `held:false`, an unavailable lane, an unknown `strength`) is NOT verified, never clean.
+- The Tor check answers "NOT a known Tor relay" only when the whole result fits in one page; otherwise it is NOT verified (the relay search is fuzzy and has no exact-address filter).
+- A workspace scan no longer triggers a second automatic scan, with its own budget, for each file it opens.
 - **The API key moved to VS Code secret storage.** New command **DugganUSA: Set API Key**. A key in `dugganusa.apiKey` (user settings) is migrated once and the setting is cleared.
 
 ### Changed
